@@ -132,50 +132,33 @@ namespace
     }
 } // namespace
 
+struct LidarTileRanges
+{
+    int tile_min_el     = 0;
+    int tile_max_el     = 0;
+    int az_ranges[2][2] = {
+        {0, 0},
+        {0, 0}
+    };
+    bool periodic_az = false;
+};
+
 template<typename scalar_t>
-__global__ void intersect_tile_lidar_kernel(
-    // if the data is [...,  N, ...] or [nnz, ...] (packed)
-    const bool packed,
-    // parallelize over I * N, only used if packed is False
-    const uint32_t I,
-    const uint32_t N,
-    // parallelize over nnz, only used if packed is True
-    const uint32_t nnz,
-    RowOffsetStructuredSpinningLidarModel::KernelParameters sensor_params,
-    const int64_t *__restrict__ image_ids,    // [nnz] optional
-    const int64_t *__restrict__ gaussian_ids, // [nnz] optional
-    // data
-    const scalar_t *__restrict__ means2d,            // [..., N, 2] or [nnz, 2]
-    const int32_t *__restrict__ radii,               // [..., N, 2] or [nnz, 2]
-    const scalar_t *__restrict__ depths,             // [..., N] or [nnz]
-    const int64_t *__restrict__ cum_tiles_per_gauss, // [..., N] or [nnz]
-    const uint32_t tile_n_bits,
-    const uint32_t image_n_bits,
-    int32_t *__restrict__ tiles_per_gauss, // [..., N] or [nnz]
-    int64_t *__restrict__ isect_ids,       // [n_isects]
-    int32_t *__restrict__ flatten_ids      // [n_isects]
+__device__ int64_t count_lidar_tiles_for_gaussian(
+    const uint32_t idxgauss,
+    const RowOffsetStructuredSpinningLidarModel &sensor,
+    const scalar_t *__restrict__ means2d,
+    const int32_t *__restrict__ radii,
+    LidarTileRanges &ranges
 )
 {
-    // parallelize over I * N.
-    uint32_t idxgauss = cg::this_grid().thread_rank();
-    bool first_pass   = cum_tiles_per_gauss == nullptr;
-    if(idxgauss >= (packed ? nnz : I * N))
-    {
-        return;
-    }
-
     const float radius_x = radii[idxgauss * 2];
     const float radius_y = radii[idxgauss * 2 + 1];
     if(radius_x <= 0 || radius_y <= 0)
     {
-        if(first_pass)
-        {
-            tiles_per_gauss[idxgauss] = 0;
-        }
-        return;
+        return 0;
     }
 
-    const RowOffsetStructuredSpinningLidarModel sensor(sensor_params, 0);
     const RowOffsetStructuredSpinningLidarModelParametersExtDevice &lidar = sensor.parameters.lidar;
 
     const int raycdf_size_az = lidar.cdf_resolution_azimuth;
@@ -248,11 +231,7 @@ __global__ void intersect_tile_lidar_kernel(
     const int max_dense_el = sample_dense_el<RoundCeil>(end_el, fov_span_pix_el, raycdf_size_el);
     if(min_dense_el >= max_dense_el)
     {
-        if(first_pass)
-        {
-            tiles_per_gauss[idxgauss] = 0;
-        }
-        return;
+        return 0;
     }
     // [min_dense_el,max_dense_el) is a half-open range.
     // Make sure that [tile_min_el,tile_max_el) also is.
@@ -301,19 +280,12 @@ __global__ void intersect_tile_lidar_kernel(
 
     if(!has_raysA && !has_raysB)
     {
-        if(first_pass)
-        {
-            tiles_per_gauss[idxgauss] = 0;
-        }
-        return;
+        return 0;
     }
 
     const bool periodic_az = fov_span_pix_az >= full_circle_pix;
 
-    int az_ranges[2][2] = {
-        {0, 0},
-        {0, 0}
-    };
+    auto &az_ranges = ranges.az_ranges;
     if(has_raysA)
     {
         az_ranges[0][0] = begA_tile;
@@ -366,22 +338,97 @@ __global__ void intersect_tile_lidar_kernel(
 
     assert(tile_min_el <= tile_max_el);
 
+    ranges.tile_min_el = tile_min_el;
+    ranges.tile_max_el = tile_max_el;
+    ranges.periodic_az = periodic_az;
+
+    const int az_span = max(az_ranges[0][1] - az_ranges[0][0], 0) + max(az_ranges[1][1] - az_ranges[1][0], 0);
+    return static_cast<int64_t>(tile_max_el - tile_min_el) * az_span;
+}
+
+template<typename scalar_t>
+__global__ void intersect_tile_lidar_kernel(
+    // if the data is [...,  N, ...] or [nnz, ...] (packed)
+    const bool packed,
+    // parallelize over I * N, only used if packed is False
+    const uint32_t I,
+    const uint32_t N,
+    // parallelize over nnz, only used if packed is True
+    const uint32_t nnz,
+    RowOffsetStructuredSpinningLidarModel::KernelParameters sensor_params,
+    const int64_t *__restrict__ image_ids,    // [nnz] optional
+    const int64_t *__restrict__ gaussian_ids, // [nnz] optional
+    // data
+    const scalar_t *__restrict__ means2d,            // [..., N, 2] or [nnz, 2]
+    const int32_t *__restrict__ radii,               // [..., N, 2] or [nnz, 2]
+    const scalar_t *__restrict__ depths,             // [..., N] or [nnz]
+    const int64_t *__restrict__ cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
+    const uint32_t tile_n_bits,
+    const uint32_t image_n_bits,
+    int64_t *__restrict__ tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
+    int64_t *__restrict__ isect_ids,       // [n_isects]
+    int32_t *__restrict__ flatten_ids,     // [n_isects]
+    int64_t *__restrict__ image_offsets    // [I + 1], dense segmented sort only
+)
+{
+    const uint32_t idxgauss = cg::this_grid().thread_rank();
+    const bool first_pass   = cum_tiles_per_block == nullptr;
+    int64_t block_start     = 0;
+    if(!first_pass)
+    {
+        block_start = blockIdx.x == 0 ? 0 : cum_tiles_per_block[blockIdx.x - 1];
+        if(image_offsets == nullptr && block_start == cum_tiles_per_block[blockIdx.x])
+        {
+            return; // Uniform across the block: nothing to emit.
+        }
+    }
+
+    const bool active = idxgauss < (packed ? nnz : static_cast<int64_t>(I) * N);
+    const RowOffsetStructuredSpinningLidarModel sensor(sensor_params, 0);
+    const RowOffsetStructuredSpinningLidarModelParametersExtDevice &lidar = sensor.parameters.lidar;
+    const int64_t image_id = active ? (packed ? image_ids[idxgauss] : idxgauss / N) : 0;
+
+    // Keep the ranges in registers for emission after reconstructing offsets.
+    LidarTileRanges ranges;
+    const int64_t tile_count = active ? count_lidar_tiles_for_gaussian(idxgauss, sensor, means2d, radii, ranges) : 0;
+    // All lanes participate in the collectives, including inactive and culled Gaussians.
     if(first_pass)
     {
-        const int az_span = max(az_ranges[0][1] - az_ranges[0][0], 0) + max(az_ranges[1][1] - az_ranges[1][0], 0);
-        tiles_per_gauss[idxgauss] = (tile_max_el - tile_min_el) * az_span;
+        using BlockReduce = cub::BlockReduce<int64_t, INTERSECT_TILE_BLOCK_SIZE>;
+        __shared__ typename BlockReduce::TempStorage reduce_storage;
+        const int64_t block_count = BlockReduce(reduce_storage).Sum(tile_count);
+        if(threadIdx.x == 0)
+        {
+            tiles_per_block[blockIdx.x] = block_count;
+        }
         return;
     }
 
-    int64_t image_id;
-    if(packed)
+    using BlockScan = cub::BlockScan<int64_t, INTERSECT_TILE_BLOCK_SIZE>;
+    __shared__ typename BlockScan::TempStorage scan_storage;
+    int64_t local_offset;
+    BlockScan(scan_storage).ExclusiveSum(tile_count, local_offset);
+    const int64_t gaussian_offset = block_start + local_offset;
+    // Image boundaries can fall inside a block, including an empty one.
+    if(image_offsets != nullptr && active && idxgauss % N == 0)
     {
-        image_id = image_ids[idxgauss];
+        image_offsets[idxgauss / N] = gaussian_offset;
     }
-    else
+    if(image_offsets != nullptr && idxgauss == static_cast<int64_t>(I) * N - 1)
     {
-        image_id = idxgauss / N;
+        image_offsets[I] = gaussian_offset + tile_count;
     }
+    if(tile_count == 0)
+    {
+        return;
+    }
+
+    const int tile_min_el  = ranges.tile_min_el;
+    const int tile_max_el  = ranges.tile_max_el;
+    const auto &az_ranges  = ranges.az_ranges;
+    const bool periodic_az = ranges.periodic_az;
+    const int n_bins_az    = static_cast<int>(lidar.n_bins_azimuth);
+
     const int64_t image_id_enc = image_id << (32 + tile_n_bits);
 
     // Narrow to float so the 32-bit depth field is a monotonic ordering for
@@ -395,7 +442,7 @@ __global__ void intersect_tile_lidar_kernel(
     assert(depth_f >= 0.f);
     const int64_t depth_id_enc = static_cast<int64_t>(__float_as_uint(depth_f));
 
-    int64_t idxflatten = (idxgauss == 0) ? 0 : cum_tiles_per_gauss[idxgauss - 1];
+    int64_t idxflatten = gaussian_offset;
 #pragma unroll
     for(int r = 0; r < 2; ++r)
     {
@@ -411,7 +458,7 @@ __global__ void intersect_tile_lidar_kernel(
             }
         }
     }
-    assert(idxflatten == cum_tiles_per_gauss[idxgauss]);
+    assert(idxflatten == gaussian_offset + tile_count);
 }
 
 void launch_intersect_tile_lidar_kernel(
@@ -423,16 +470,17 @@ void launch_intersect_tile_lidar_kernel(
     const at::optional<at::Tensor> image_ids,    // [nnz]
     const at::optional<at::Tensor> gaussian_ids, // [nnz]
     const uint32_t I,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
+    at::optional<at::Tensor> tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     at::optional<at::Tensor> isect_ids,       // [n_isects]
-    at::optional<at::Tensor> flatten_ids      // [n_isects]
+    at::optional<at::Tensor> flatten_ids,     // [n_isects]
+    at::optional<at::Tensor> image_offsets    // [I + 1], segmented-sort boundaries written during emit
 )
 {
     bool packed = means2d.dim() == 2;
 
-    uint32_t N, nnz;
+    uint32_t N = 0, nnz = 0;
     int64_t n_elements;
     if(packed)
     {
@@ -465,9 +513,8 @@ void launch_intersect_tile_lidar_kernel(
         ")."
     );
 
-    dim3 threads(256);
+    dim3 threads(INTERSECT_TILE_BLOCK_SIZE);
     dim3 grid((n_elements + threads.x - 1) / threads.x);
-    int64_t shmem_size = 0; // No shared memory used in this kernel
 
     if(n_elements == 0)
     {
@@ -480,7 +527,7 @@ void launch_intersect_tile_lidar_kernel(
         "intersect_tile_lidar_kernel",
         [&]()
         {
-            intersect_tile_lidar_kernel<scalar_t><<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
+            intersect_tile_lidar_kernel<scalar_t><<<grid, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
                 packed,
                 I,
                 N,
@@ -491,12 +538,13 @@ void launch_intersect_tile_lidar_kernel(
                 means2d.const_data_ptr<scalar_t>(),
                 radii.const_data_ptr<int32_t>(),
                 depths.const_data_ptr<scalar_t>(),
-                cum_tiles_per_gauss.has_value() ? cum_tiles_per_gauss.value().data_ptr<int64_t>() : nullptr,
+                cum_tiles_per_block.has_value() ? cum_tiles_per_block.value().const_data_ptr<int64_t>() : nullptr,
                 tile_n_bits,
                 image_n_bits,
-                tiles_per_gauss.has_value() ? tiles_per_gauss.value().data_ptr<int32_t>() : nullptr,
+                tiles_per_block.has_value() ? tiles_per_block.value().data_ptr<int64_t>() : nullptr,
                 isect_ids.has_value() ? isect_ids.value().data_ptr<int64_t>() : nullptr,
-                flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr
+                flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr,
+                image_offsets.has_value() ? image_offsets.value().data_ptr<int64_t>() : nullptr
             );
         }
     );

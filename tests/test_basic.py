@@ -1299,18 +1299,18 @@ def test_isect(test_data, dtype: torch.dtype, batch_dims: Tuple[int, ...]):
     tile_width = math.ceil(width / tile_size)
     tile_height = math.ceil(height / tile_size)
 
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
     assert isect_offsets.dtype == torch.int64
 
-    _tiles_per_gauss, _isect_ids, _gauss_ids = _isect_tiles(
+    _tiles_per_block, _isect_ids, _gauss_ids = _isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     _isect_offsets = _isect_offset_encode(_isect_ids, I, tile_width, tile_height)
 
-    torch.testing.assert_close(tiles_per_gauss, _tiles_per_gauss)
+    torch.testing.assert_close(tiles_per_block, _tiles_per_block)
     torch.testing.assert_close(isect_ids, _isect_ids)
     torch.testing.assert_close(flatten_ids, _gauss_ids)
     torch.testing.assert_close(isect_offsets, _isect_offsets)
@@ -1320,7 +1320,10 @@ def test_isect(test_data, dtype: torch.dtype, batch_dims: Tuple[int, ...]):
 @pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT/Lidar support isn't built in")
 @pytest.mark.parametrize("batch_dims", [(), (2,), (1, 2)])
 @pytest.mark.parametrize("lidar_model", ["pandar128", "at128"])
-def test_isect_lidar(lidar_model, batch_dims: Tuple[int, ...]):
+@pytest.mark.parametrize(
+    "N,segmented", [(1000, False), (0, True), (256, True), (257, True)]
+)
+def test_isect_lidar(lidar_model, batch_dims: Tuple[int, ...], N: int, segmented: bool):
     from gsplat.cuda._torch_impl_lidar import (
         _isect_tiles_lidar,
         ANGLE_TO_PIXEL_SCALING_FACTOR,
@@ -1337,7 +1340,7 @@ def test_isect_lidar(lidar_model, batch_dims: Tuple[int, ...]):
         lidar_params, angles_to_columns_map, tiling
     )
 
-    C, N = 3, 1000  # cameras and gaussians
+    C = 3
 
     test_data = {
         "means2d": torch.randn(C, N, 2, device=device)
@@ -1347,6 +1350,10 @@ def test_isect_lidar(lidar_model, batch_dims: Tuple[int, ...]):
         * torch.tensor([math.pi, lidar.fov_vert_rad.span / 2], device=device),
         "depths": torch.rand(C, N, device=device),
     }
+    if segmented:
+        # Image boundaries inside blocks and inside wholly empty blocks.
+        test_data["radii"][1].zero_()
+        test_data["radii"][2, :128].zero_()
     test_data = expand(test_data, batch_dims)
     means2d = test_data["means2d"] * ANGLE_TO_PIXEL_SCALING_FACTOR
     radii = torch.ceil(test_data["radii"] * ANGLE_TO_PIXEL_SCALING_FACTOR).to(
@@ -1354,15 +1361,17 @@ def test_isect_lidar(lidar_model, batch_dims: Tuple[int, ...]):
     )
     depths = test_data["depths"]
 
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles_lidar(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles_lidar(
+        lidar, means2d, radii, depths, sort=True, segmented=segmented
+    )
+    assert tiles_per_block.shape == ((depths.numel() + 255) // 256,)
+    assert tiles_per_block.dtype == torch.int64
+
+    _tiles_per_block, _isect_ids, _flatten_ids = _isect_tiles_lidar(
         lidar, means2d, radii, depths, sort=True
     )
 
-    _tiles_per_gauss, _isect_ids, _flatten_ids = _isect_tiles_lidar(
-        lidar, means2d, radii, depths, sort=True
-    )
-
-    torch.testing.assert_close(tiles_per_gauss, _tiles_per_gauss)
+    torch.testing.assert_close(tiles_per_block, _tiles_per_block)
     torch.testing.assert_close(isect_ids, _isect_ids)
     torch.testing.assert_close(flatten_ids, _flatten_ids)
 
@@ -2481,21 +2490,21 @@ def test_isect_lidar_corner_cases(
     gaussian = gaussian_param
 
     # Call cuda implementation
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles_lidar(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles_lidar(
         lidar, gaussian.means2d, gaussian.radii, gaussian.depths, sort=False
     )
     # Call reference implementation
-    _tiles_per_gauss, _isect_ids, _flatten_ids = _isect_tiles_lidar(
+    _tiles_per_block, _isect_ids, _flatten_ids = _isect_tiles_lidar(
         lidar, gaussian.means2d, gaussian.radii, gaussian.depths, sort=False
     )
 
     # CUDA and PyTorch reference must agree for this corner-case setup.
-    torch.testing.assert_close(tiles_per_gauss, _tiles_per_gauss)
+    torch.testing.assert_close(tiles_per_block, _tiles_per_block)
     torch.testing.assert_close(isect_ids, _isect_ids)
     torch.testing.assert_close(flatten_ids, _flatten_ids)
 
-    assert tiles_per_gauss.shape[0] == 1
-    observed_tiles = int(tiles_per_gauss.item())
+    assert tiles_per_block.shape[0] == 1
+    observed_tiles = int(tiles_per_block.item())
 
     hfov_start_pix = lidar.fov_horiz_rad.start * ANGLE_TO_PIXEL_SCALING_FACTOR
 
@@ -2583,7 +2592,7 @@ def test_rasterize_to_pixels(test_data, channels: int, batch_dims: Tuple[int, ..
     tile_size = 16 if channels <= 32 else 4
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
@@ -3476,7 +3485,7 @@ def test_rasterize_to_pixels_hit_distance_principal_axis(
     )
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
@@ -3740,7 +3749,7 @@ def test_rasterize_to_pixels_eval3d(
     if camera_model == "lidar":
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
-        _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles_lidar(
+        _tiles_per_block, isect_ids, flatten_ids = isect_tiles_lidar(
             lidar_coeffs,
             means2d,
             radii,
@@ -3749,7 +3758,7 @@ def test_rasterize_to_pixels_eval3d(
     else:
         tile_width = math.ceil(width / float(tile_size))
         tile_height = math.ceil(height / float(tile_size))
-        tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        tiles_per_block, isect_ids, flatten_ids = isect_tiles(
             means2d, radii, depths, tile_size, tile_width, tile_height
         )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
@@ -4936,7 +4945,7 @@ def test_rasterize_eval3d_parallel_batch_backward_accepts_unused_normals():
     )
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
-    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+    _tiles_per_block, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, C, tile_width, tile_height)
@@ -7893,10 +7902,8 @@ def test_isect_tiles_lidar_double_depth():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT/Lidar support isn't built in")
 def test_isect_tiles_packed_segmented_rejected():
-    # In packed mode tiles_per_gauss is 1-D [nnz], so the per-image segment
-    # offsets collapse to a single [0, total] buffer; a segmented radix sort
-    # over n_images segments would read past it. The op must reject the
-    # combination rather than corrupt the sort.
+    # Segmented-sort boundaries require the dense per-image Gaussian layout.
+    # Packed inputs must still reject this unsupported combination.
     from gsplat.cuda._wrapper import isect_tiles
 
     torch.manual_seed(42)
@@ -8130,17 +8137,17 @@ def test_isect_offset_power_of_two_tiles(tile_width: int, tile_height: int):
     radii = torch.randint(0, tile_size, (C, N, 2), device=device, dtype=torch.int32)
     depths = torch.rand(C, N, device=device)
 
-    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+    tiles_per_block, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
 
-    _tiles_per_gauss, _isect_ids, _gauss_ids = _isect_tiles(
+    _tiles_per_block, _isect_ids, _gauss_ids = _isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     _isect_offsets = _isect_offset_encode(_isect_ids, I, tile_width, tile_height)
 
-    torch.testing.assert_close(tiles_per_gauss, _tiles_per_gauss)
+    torch.testing.assert_close(tiles_per_block, _tiles_per_block)
     torch.testing.assert_close(isect_ids, _isect_ids)
     torch.testing.assert_close(flatten_ids, _gauss_ids)
     torch.testing.assert_close(isect_offsets, _isect_offsets)

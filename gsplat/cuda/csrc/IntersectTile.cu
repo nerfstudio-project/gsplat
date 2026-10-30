@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+#include "CudaCompat.h"
+
 #include <ATen/Dispatch.h>
 #include <ATen/Functions.h>
 #include <ATen/core/Tensor.h>
@@ -211,56 +213,34 @@ inline __device__ uint32_t accutile_process_tiles(
 // ============================================================
 
 template<typename scalar_t>
-__global__ void intersect_tile_kernel(
-    const int64_t offset,
-    const int64_t count,
-    // if the data is [...,  N, ...] or [nnz, ...] (packed)
+__device__ int32_t intersect_tiles_for_gaussian(
+    const uint32_t idx,
     const bool packed,
-    // parallelize over I * N, only used if packed is False
-    const uint32_t I,
     const uint32_t N,
-    // parallelize over nnz, only used if packed is True
-    const uint32_t nnz,
-    const int64_t *__restrict__ image_ids,    // [nnz] optional
-    const int64_t *__restrict__ gaussian_ids, // [nnz] optional
-    // data
-    const scalar_t *__restrict__ means2d,            // [..., N, 2] or [nnz, 2]
-    const int32_t *__restrict__ radii,               // [..., N, 2] or [nnz, 2]
-    const scalar_t *__restrict__ depths,             // [..., N] or [nnz]
-    const float *__restrict__ conics,                // [..., N, 3] or [nnz, 3]  (Sigma^{-1} upper tri)
-    const float *__restrict__ opacities,             // [..., N] or [nnz]
-    const int64_t *__restrict__ cum_tiles_per_gauss, // [..., N] or [nnz]
+    const int64_t *__restrict__ image_ids,
+    const scalar_t *__restrict__ means2d,
+    const int32_t *__restrict__ radii,
+    const scalar_t *__restrict__ depths,
+    const float *__restrict__ conics,
+    const float *__restrict__ opacities,
     const uint32_t tile_size,
     const uint32_t tile_width,
     const uint32_t tile_height,
     const uint32_t tile_n_bits,
-    const uint32_t image_n_bits,
     const int64_t key_start,
     const int64_t key_end,
-    const bool *__restrict__ tile_mask,    // [I, tile_height, tile_width] optional
-    int32_t *__restrict__ tiles_per_gauss, // [..., N] or [nnz]
-    int64_t *__restrict__ isect_ids,       // [n_isects]
-    int32_t *__restrict__ flatten_ids      // [n_isects]
+    const bool *__restrict__ tile_mask,
+    int64_t cur_idx,
+    int64_t *__restrict__ isect_ids,
+    int32_t *__restrict__ flatten_ids
 )
 {
-    // parallelize over I * N.
-    uint32_t idx    = cg::this_grid().thread_rank();
-    bool first_pass = cum_tiles_per_gauss == nullptr;
-    if(idx >= count)
-    {
-        return;
-    }
-    idx += offset;
-
-    const float radius_x = radii[idx * 2];
-    const float radius_y = radii[idx * 2 + 1];
+    const bool first_pass = isect_ids == nullptr;
+    const float radius_x  = radii[idx * 2];
+    const float radius_y  = radii[idx * 2 + 1];
     if(radius_x <= 0 || radius_y <= 0)
     {
-        if(first_pass)
-        {
-            tiles_per_gauss[idx] = 0;
-        }
-        return;
+        return 0;
     }
 
     float2 mean2d = {(float)means2d[2 * idx], (float)means2d[2 * idx + 1]};
@@ -327,15 +307,10 @@ __global__ void intersect_tile_kernel(
         int x_span = rect_max.x - rect_min.x;
         if(y_span * x_span == 0)
         {
-            if(first_pass)
-            {
-                tiles_per_gauss[idx] = 0;
-            }
-            return;
+            return 0;
         }
 
-        bool isY        = y_span < x_span;
-        int64_t cur_idx = first_pass ? 0 : ((idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1]);
+        bool isY = y_span < x_span;
 
         uint32_t count = accutile_process_tiles(
             A,
@@ -366,10 +341,7 @@ __global__ void intersect_tile_kernel(
             &cur_idx
         );
 
-        if(first_pass)
-        {
-            tiles_per_gauss[idx] = static_cast<int32_t>(count);
-        }
+        return static_cast<int32_t>(count);
     }
     else
     {
@@ -387,7 +359,7 @@ __global__ void intersect_tile_kernel(
         tile_max.y = min(max(0, (int32_t)ceil(tile_y + tile_radius_y)), tile_height);
 
         // Sparse path: restrict to caller-active tiles. The same mask is applied
-        // in both passes so cum_tiles_per_gauss stays consistent with the emit.
+        // in both passes so the block counts stay consistent with the emit.
         // Dense callers pass tile_mask == nullptr and keep the original
         // closed-form count and unfiltered emit, byte-for-byte unchanged.
         const bool *mask_img = nullptr;
@@ -427,11 +399,9 @@ __global__ void intersect_tile_kernel(
                     }
                 }
             }
-            tiles_per_gauss[idx] = count;
-            return;
+            return count;
         }
 
-        int64_t cur_idx = (idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1];
         for(int32_t i = tile_min.y; i < tile_max.y; ++i)
         {
             TileColumnRange range = row_key_column_range(
@@ -461,6 +431,145 @@ __global__ void intersect_tile_kernel(
             }
         }
     }
+    return 0;
+}
+
+// Both collectives require all lanes to participate, with zero counts for inactive lanes.
+__device__ void reduce_tile_block(const int64_t tile_count, int64_t *tiles_per_block)
+{
+    using BlockReduce = cub::BlockReduce<int64_t, INTERSECT_TILE_BLOCK_SIZE>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    const int64_t block_count = BlockReduce(temp_storage).Sum(tile_count);
+    if(threadIdx.x == 0)
+    {
+        tiles_per_block[blockIdx.x] = block_count;
+    }
+}
+
+__device__ int64_t scan_tile_block(const int64_t tile_count)
+{
+    // Scan in Gaussian order to retain equal-depth ordering within each tile.
+    using BlockScan = cub::BlockScan<int64_t, INTERSECT_TILE_BLOCK_SIZE>;
+    __shared__ typename BlockScan::TempStorage temp_storage;
+    int64_t gaussian_offset;
+    BlockScan(temp_storage).ExclusiveSum(tile_count, gaussian_offset);
+    return gaussian_offset;
+}
+
+// Count and emit share one block per INTERSECT_TILE_BLOCK_SIZE Gaussians.
+// Only block totals are scanned globally; emission reconstructs offsets in
+// Gaussian order, preserving the input ordering of equal-depth intersections.
+template<typename scalar_t>
+__global__ void intersect_tile_kernel(
+    const int64_t offset,
+    const int64_t count,
+    const bool packed,
+    const uint32_t I,
+    const uint32_t N,
+    const uint32_t nnz,
+    const int64_t *__restrict__ image_ids,
+    const int64_t *__restrict__ gaussian_ids,
+    const scalar_t *__restrict__ means2d,
+    const int32_t *__restrict__ radii,
+    const scalar_t *__restrict__ depths,
+    const float *__restrict__ conics,
+    const float *__restrict__ opacities,
+    const int64_t *__restrict__ cum_tiles_per_block, // [ceil(count / INTERSECT_TILE_BLOCK_SIZE)]
+    const uint32_t tile_size,
+    const uint32_t tile_width,
+    const uint32_t tile_height,
+    const uint32_t tile_n_bits,
+    const uint32_t image_n_bits,
+    const int64_t key_start,
+    const int64_t key_end,
+    const bool *__restrict__ tile_mask,
+    int64_t *__restrict__ tiles_per_block, // [ceil(count / INTERSECT_TILE_BLOCK_SIZE)]
+    int64_t *__restrict__ isect_ids,
+    int32_t *__restrict__ flatten_ids,
+    int64_t *__restrict__ image_offsets // [I + 1], dense segmented sort only
+)
+{
+    const bool first_pass = isect_ids == nullptr;
+    int64_t block_start   = 0;
+    if(!first_pass)
+    {
+        const int64_t block_idx = offset / INTERSECT_TILE_BLOCK_SIZE + blockIdx.x;
+        block_start             = block_idx == 0 ? 0 : cum_tiles_per_block[block_idx - 1];
+        if(image_offsets == nullptr && block_start == cum_tiles_per_block[block_idx])
+        {
+            return; // Uniform across the block: nothing to emit.
+        }
+    }
+
+    const int64_t local_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t idx       = local_idx + offset;
+    int64_t tile_count      = 0;
+    if(local_idx < count)
+    {
+        // Recount during emission to reconstruct offsets without per-Gaussian storage.
+        tile_count = intersect_tiles_for_gaussian(
+            idx,
+            packed,
+            N,
+            image_ids,
+            means2d,
+            radii,
+            depths,
+            conics,
+            opacities,
+            tile_size,
+            tile_width,
+            tile_height,
+            tile_n_bits,
+            key_start,
+            key_end,
+            tile_mask,
+            0,
+            nullptr,
+            nullptr
+        );
+    }
+
+    if(first_pass)
+    {
+        reduce_tile_block(tile_count, tiles_per_block + offset / INTERSECT_TILE_BLOCK_SIZE);
+        return;
+    }
+    const int64_t gaussian_offset = block_start + scan_tile_block(tile_count);
+    // Image boundaries can fall inside a block, including an empty one.
+    if(image_offsets != nullptr && local_idx < count && idx % N == 0)
+    {
+        image_offsets[idx / N] = gaussian_offset;
+    }
+    if(image_offsets != nullptr && idx == static_cast<int64_t>(I) * N - 1)
+    {
+        image_offsets[I] = gaussian_offset + tile_count;
+    }
+    if(tile_count == 0)
+    {
+        return;
+    }
+    intersect_tiles_for_gaussian(
+        idx,
+        packed,
+        N,
+        image_ids,
+        means2d,
+        radii,
+        depths,
+        conics,
+        opacities,
+        tile_size,
+        tile_width,
+        tile_height,
+        tile_n_bits,
+        key_start,
+        key_end,
+        tile_mask,
+        gaussian_offset,
+        isect_ids,
+        flatten_ids
+    );
 }
 
 void launch_intersect_tile_kernel(
@@ -476,14 +585,15 @@ void launch_intersect_tile_kernel(
     const uint32_t tile_size,
     const uint32_t tile_width,
     const uint32_t tile_height,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
+    at::optional<at::Tensor> tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     at::optional<at::Tensor> isect_ids,       // [n_isects]
     at::optional<at::Tensor> flatten_ids,     // [n_isects]
     // sparse-only: restrict enumeration to active tiles ([I, tile_height,
     // tile_width] bool). nullopt for the dense path.
-    const at::optional<at::Tensor> tile_mask
+    const at::optional<at::Tensor> tile_mask,
+    at::optional<at::Tensor> image_offsets // [I + 1], segmented-sort boundaries written during emit
 )
 {
     bool packed = means2d.dim() == 2;
@@ -521,8 +631,8 @@ void launch_intersect_tile_kernel(
         ")."
     );
 
-    constexpr unsigned int threads = 256;
-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
+    constexpr unsigned int threads = INTERSECT_TILE_BLOCK_SIZE;
+    unsigned int blocks            = static_cast<unsigned int>(gsplat::ceil_div<int64_t>(n_elements, threads));
 
     if(n_elements == 0)
     {
@@ -550,7 +660,7 @@ void launch_intersect_tile_kernel(
                 depths.const_data_ptr<scalar_t>(),
                 conics.has_value() ? conics.value().const_data_ptr<float>() : nullptr,
                 opacities.has_value() ? opacities.value().const_data_ptr<float>() : nullptr,
-                cum_tiles_per_gauss.has_value() ? cum_tiles_per_gauss.value().const_data_ptr<int64_t>() : nullptr,
+                cum_tiles_per_block.has_value() ? cum_tiles_per_block.value().const_data_ptr<int64_t>() : nullptr,
                 tile_size,
                 tile_width,
                 tile_height,
@@ -559,9 +669,10 @@ void launch_intersect_tile_kernel(
                 key_start,
                 key_end,
                 tile_mask.has_value() ? tile_mask.value().const_data_ptr<bool>() : nullptr,
-                tiles_per_gauss.has_value() ? tiles_per_gauss.value().data_ptr<int32_t>() : nullptr,
+                tiles_per_block.has_value() ? tiles_per_block.value().data_ptr<int64_t>() : nullptr,
                 isect_ids.has_value() ? isect_ids.value().data_ptr<int64_t>() : nullptr,
-                flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr
+                flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr,
+                image_offsets.has_value() ? image_offsets.value().data_ptr<int64_t>() : nullptr
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
@@ -581,11 +692,12 @@ void launch_intersect_tile_kernels(
     const uint32_t tile_size,
     const uint32_t tile_width,
     const uint32_t tile_height,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
+    at::optional<at::Tensor> tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     at::optional<at::Tensor> isect_ids,       // [n_isects]
-    at::optional<at::Tensor> flatten_ids      // [n_isects]
+    at::optional<at::Tensor> flatten_ids,     // [n_isects]
+    at::optional<at::Tensor> image_offsets    // [I + 1], segmented-sort boundaries written during emit
 )
 {
     bool packed = means2d.dim() == 2;
@@ -610,20 +722,21 @@ void launch_intersect_tile_kernels(
     const int64_t key_end       = static_cast<int64_t>(I) * n_tiles;
     assert(image_n_bits + tile_n_bits <= 32);
 
-    constexpr unsigned int threads = 256;
+    constexpr unsigned int threads = INTERSECT_TILE_BLOCK_SIZE;
     if(n_elements == 0)
     {
         return;
     }
 
+    // Partition whole Gaussian blocks so count and emit share the global prefix layout.
     for(const auto device_id: c10::irange(c10::cuda::device_count()))
     {
         C10_CUDA_CHECK(cudaSetDevice(device_id));
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t offset, count;
-        std::tie(offset, count) = chunk(n_elements, device_id);
-        unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
+        std::tie(offset, count) = aligned_chunk(threads, n_elements, device_id);
+        unsigned int blocks     = static_cast<unsigned int>(gsplat::ceil_div<int64_t>(count, threads));
         if(blocks > 0)
         {
             AT_DISPATCH_FLOATING_TYPES(
@@ -645,7 +758,7 @@ void launch_intersect_tile_kernels(
                         depths.const_data_ptr<scalar_t>(),
                         conics.has_value() ? conics.value().const_data_ptr<float>() : nullptr,
                         opacities.has_value() ? opacities.value().const_data_ptr<float>() : nullptr,
-                        cum_tiles_per_gauss.has_value() ? cum_tiles_per_gauss.value().const_data_ptr<int64_t>()
+                        cum_tiles_per_block.has_value() ? cum_tiles_per_block.value().const_data_ptr<int64_t>()
                                                         : nullptr,
                         tile_size,
                         tile_width,
@@ -655,9 +768,10 @@ void launch_intersect_tile_kernels(
                         key_start,
                         key_end,
                         nullptr,
-                        tiles_per_gauss.has_value() ? tiles_per_gauss.value().data_ptr<int32_t>() : nullptr,
+                        tiles_per_block.has_value() ? tiles_per_block.value().data_ptr<int64_t>() : nullptr,
                         isect_ids.has_value() ? isect_ids.value().data_ptr<int64_t>() : nullptr,
-                        flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr
+                        flatten_ids.has_value() ? flatten_ids.value().data_ptr<int32_t>() : nullptr,
+                        image_offsets.has_value() ? image_offsets.value().data_ptr<int64_t>() : nullptr
                     );
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
                 }
@@ -667,20 +781,115 @@ void launch_intersect_tile_kernels(
     merge_streams();
 }
 
-__global__ void add_counts_kernel(
-    const int64_t count, const int32_t *__restrict__ local_counts, int32_t *__restrict__ tiles_per_gauss
+// DGX counts only intersections in this device's tile-key range. Recount them
+// during emission so each device retains only the scanned block totals.
+template<typename scalar_t>
+__global__ void intersect_tile_kernel_privateuseone(
+    const int64_t offset,
+    const int64_t count,
+    const bool packed,
+    const uint32_t I,
+    const uint32_t N,
+    const uint32_t nnz,
+    const int64_t *__restrict__ image_ids,
+    const int64_t *__restrict__ gaussian_ids,
+    const scalar_t *__restrict__ means2d,
+    const int32_t *__restrict__ radii,
+    const scalar_t *__restrict__ depths,
+    const float *__restrict__ conics,
+    const float *__restrict__ opacities,
+    int64_t *__restrict__ tiles_per_block, // [ceil(count / INTERSECT_TILE_BLOCK_SIZE)], scanned for emit
+    const uint32_t tile_size,
+    const uint32_t tile_width,
+    const uint32_t tile_height,
+    const uint32_t tile_n_bits,
+    const uint32_t image_n_bits,
+    const int64_t key_start,
+    const int64_t key_end,
+    const bool *__restrict__ tile_mask,
+    int64_t *__restrict__ global_tiles_per_block, // Global raw block counts, count pass only
+    int64_t *__restrict__ isect_ids,
+    int32_t *__restrict__ flatten_ids
 )
 {
-    int64_t idx = cg::this_grid().thread_rank();
-    if(idx >= count)
+    const bool first_pass = isect_ids == nullptr;
+    int64_t block_start   = 0;
+    if(!first_pass)
+    {
+        const int64_t *cum_tiles_per_block = tiles_per_block;
+        block_start                        = blockIdx.x == 0 ? 0 : cum_tiles_per_block[blockIdx.x - 1];
+        if(block_start == cum_tiles_per_block[blockIdx.x])
+        {
+            return; // Uniform across the block: nothing to emit on this device.
+        }
+    }
+
+    const int64_t local_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t idx       = local_idx + offset;
+    int64_t tile_count      = 0;
+    if(local_idx < count)
+    {
+        tile_count = intersect_tiles_for_gaussian(
+            idx,
+            packed,
+            N,
+            image_ids,
+            means2d,
+            radii,
+            depths,
+            conics,
+            opacities,
+            tile_size,
+            tile_width,
+            tile_height,
+            tile_n_bits,
+            key_start,
+            key_end,
+            tile_mask,
+            0,
+            nullptr,
+            nullptr
+        );
+    }
+
+    if(first_pass)
+    {
+        reduce_tile_block(tile_count, tiles_per_block);
+        if(threadIdx.x == 0)
+        {
+            atomicAdd_system(
+                reinterpret_cast<unsigned long long *>(global_tiles_per_block) + blockIdx.x,
+                static_cast<unsigned long long>(tiles_per_block[blockIdx.x])
+            );
+        }
+        return;
+    }
+    const int64_t gaussian_offset = block_start + scan_tile_block(tile_count);
+    if(tile_count == 0)
     {
         return;
     }
-    int32_t local_count = local_counts[idx];
-    if(local_count > 0)
-    {
-        atomicAdd_system(tiles_per_gauss + idx, local_count);
-    }
+    intersect_tiles_for_gaussian(
+        idx,
+        packed,
+        N,
+        image_ids,
+        means2d,
+        radii,
+        depths,
+        conics,
+        opacities,
+        tile_size,
+        tile_width,
+        tile_height,
+        tile_n_bits,
+        key_start,
+        key_end,
+        tile_mask,
+        gaussian_offset,
+        isect_ids,
+        flatten_ids
+    );
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
@@ -714,15 +923,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         n_elements = static_cast<int64_t>(I) * N;
     }
 
-    auto opt                   = depths.options();
-    at::Tensor tiles_per_gauss = at::zeros_like(depths, opt.dtype(at::kInt));
+    auto opt = depths.options();
+    at::Tensor tiles_per_block
+        = at::zeros({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
     if(n_elements == 0)
     {
         isect_ids   = at::empty({0}, opt.dtype(at::kLong));
         flatten_ids = at::empty({0}, opt.dtype(at::kInt));
-        return std::make_tuple(tiles_per_gauss, isect_ids, flatten_ids);
+        return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
     }
 
     const uint32_t n_tiles      = tile_width * tile_height;
@@ -730,16 +940,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
     const uint32_t tile_n_bits  = bits_for_count(n_tiles);
     assert(image_n_bits + tile_n_bits <= 32);
 
-    constexpr unsigned int threads = 256;
-    const int device_count         = static_cast<int>(c10::cuda::device_count());
+    const int device_count = static_cast<int>(c10::cuda::device_count());
     TORCH_CHECK(device_count > 0, "PrivateUse1 intersect_tile requires at least one CUDA device");
-    const int64_t total_tile_keys = static_cast<int64_t>(I) * n_tiles;
-    const unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
+    constexpr unsigned int threads = INTERSECT_TILE_BLOCK_SIZE;
+    const int64_t total_tile_keys  = static_cast<int64_t>(I) * n_tiles;
+    const unsigned int blocks      = static_cast<unsigned int>(gsplat::ceil_div<int64_t>(n_elements, threads));
 
-    std::vector<int32_t *> device_counts(device_count, nullptr);
-    std::vector<int64_t *> device_cumsum(device_count, nullptr);
-    std::vector<int64_t> device_intersection_offsets(device_count, 0);
-    std::vector<int64_t> device_intersection_counts(device_count, 0);
+    // Keep only one int64 count per Gaussian block on each device. Count, scan,
+    // emit, and release all use that device's current stream.
+    std::vector<int64_t *> device_cum_tiles_per_block(c10::cuda::device_count(), nullptr);
+    std::vector<int64_t> device_intersection_offsets(c10::cuda::device_count(), 0);
+    std::vector<int64_t> device_intersection_counts(c10::cuda::device_count(), 0);
 
     int64_t *device_totals = nullptr;
     C10_CUDA_CHECK(cudaMallocHost(&device_totals, device_count * sizeof(int64_t)));
@@ -749,8 +960,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         C10_CUDA_CHECK(cudaSetDevice(device_id));
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
-        C10_CUDA_CHECK(cudaMallocAsync(&device_counts[device_id], n_elements * sizeof(int32_t), stream));
-        C10_CUDA_CHECK(cudaMallocAsync(&device_cumsum[device_id], n_elements * sizeof(int64_t), stream));
+        C10_CUDA_CHECK(cudaMallocAsync(&device_cum_tiles_per_block[device_id], blocks * sizeof(int64_t), stream));
+        // Raw counts and cumulative counts share this allocation; scan in place below.
+        int64_t *device_tiles_per_block = device_cum_tiles_per_block[device_id];
 
         size_t key_offset, key_count;
         std::tie(key_offset, key_count) = chunk(total_tile_keys, device_id);
@@ -762,7 +974,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
             "intersect_tile_kernel_privateuseone_count",
             [&]()
             {
-                intersect_tile_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
+                intersect_tile_kernel_privateuseone<scalar_t><<<blocks, threads, 0, stream>>>(
                     0,
                     n_elements,
                     packed,
@@ -776,7 +988,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
                     depths.const_data_ptr<scalar_t>(),
                     conics.has_value() ? conics.value().const_data_ptr<float>() : nullptr,
                     opacities.has_value() ? opacities.value().const_data_ptr<float>() : nullptr,
-                    nullptr,
+                    device_tiles_per_block,
                     tile_size,
                     tile_width,
                     tile_height,
@@ -785,7 +997,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
                     key_start,
                     key_end,
                     nullptr,
-                    device_counts[device_id],
+                    tiles_per_block.data_ptr<int64_t>(),
                     nullptr,
                     nullptr
                 );
@@ -794,17 +1006,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         );
 
         CUB_WRAPPER_ASYNC(
-            stream, cub::DeviceScan::InclusiveSum, device_counts[device_id], device_cumsum[device_id], n_elements
+            stream, cub::DeviceScan::InclusiveSum, device_tiles_per_block, device_cum_tiles_per_block[device_id], blocks
         );
-
-        add_counts_kernel<<<blocks, threads, 0, stream>>>(
-            n_elements, device_counts[device_id], tiles_per_gauss.data_ptr<int32_t>()
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         C10_CUDA_CHECK(cudaMemcpyAsync(
             &device_totals[device_id],
-            device_cumsum[device_id] + n_elements - 1,
+            device_cum_tiles_per_block[device_id] + blocks - 1,
             sizeof(int64_t),
             cudaMemcpyDeviceToHost,
             stream
@@ -831,11 +1038,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         {
             C10_CUDA_CHECK(cudaSetDevice(device_id));
             auto stream = c10::cuda::getCurrentCUDAStream(device_id);
-            C10_CUDA_CHECK(cudaFreeAsync(device_counts[device_id], stream));
-            C10_CUDA_CHECK(cudaFreeAsync(device_cumsum[device_id], stream));
+            C10_CUDA_CHECK(cudaFreeAsync(device_cum_tiles_per_block[device_id], stream));
         }
         merge_streams();
-        return std::make_tuple(tiles_per_gauss, isect_ids, flatten_ids);
+        return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
     }
 
     for(const auto device_id: c10::irange(device_count))
@@ -851,8 +1057,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         const int64_t isect_count       = device_intersection_counts[device_id];
         if(isect_count == 0)
         {
-            C10_CUDA_CHECK(cudaFreeAsync(device_counts[device_id], stream));
-            C10_CUDA_CHECK(cudaFreeAsync(device_cumsum[device_id], stream));
+            C10_CUDA_CHECK(cudaFreeAsync(device_cum_tiles_per_block[device_id], stream));
             continue;
         }
 
@@ -861,7 +1066,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
             "intersect_tile_kernel_privateuseone_emit",
             [&]()
             {
-                intersect_tile_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
+                intersect_tile_kernel_privateuseone<scalar_t><<<blocks, threads, 0, stream>>>(
                     0,
                     n_elements,
                     packed,
@@ -875,7 +1080,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
                     depths.const_data_ptr<scalar_t>(),
                     conics.has_value() ? conics.value().const_data_ptr<float>() : nullptr,
                     opacities.has_value() ? opacities.value().const_data_ptr<float>() : nullptr,
-                    device_cumsum[device_id],
+                    device_cum_tiles_per_block[device_id],
                     tile_size,
                     tile_width,
                     tile_height,
@@ -892,8 +1097,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
             }
         );
 
-        C10_CUDA_CHECK(cudaFreeAsync(device_counts[device_id], stream));
-        C10_CUDA_CHECK(cudaFreeAsync(device_cumsum[device_id], stream));
+        C10_CUDA_CHECK(cudaFreeAsync(device_cum_tiles_per_block[device_id], stream));
     }
 
     if(sort)
@@ -919,7 +1123,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         }
     }
     merge_streams();
-    return std::make_tuple(tiles_per_gauss, isect_ids, flatten_ids);
+    return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
 }
 
 __global__ void intersect_offset_kernel(

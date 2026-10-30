@@ -391,4 +391,8 @@ def _isect_tiles_lidar(
     assert isect_ids.dtype == torch.int64, isect_ids.dtype
     assert flatten_ids.dtype == torch.int32, flatten_ids.dtype
 
-    return tiles_per_gauss, isect_ids, flatten_ids
+    # Match INTERSECT_TILE_BLOCK_SIZE in Intersect.h, including a partial final block.
+    counts = tiles_per_gauss.flatten()
+    tiles_per_block = torch.nn.functional.pad(counts, (0, -counts.numel() % 256))
+    tiles_per_block = tiles_per_block.reshape(-1, 256).sum(dim=-1, dtype=torch.int64)
+    return tiles_per_block, isect_ids, flatten_ids
