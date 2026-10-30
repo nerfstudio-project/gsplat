@@ -1022,7 +1022,7 @@ TORCH_LIBRARY(gsplat, m)
     m.def(
         "intersect_tile(Tensor means2d, Tensor radii, Tensor depths, Tensor? conics, Tensor? opacities, Tensor? "
         "image_ids, Tensor? gaussian_ids, int? n_images, int tile_size, int tile_width, int tile_height, bool sort, "
-        "bool segmented) -> (Tensor, Tensor, Tensor)"
+        "bool segmented) -> (Tensor, Tensor)"
     );
     m.def("intersect_offset(Tensor isect_ids, int I, int tile_width, int tile_height) -> Tensor");
     m.def(
@@ -1036,7 +1036,7 @@ TORCH_LIBRARY(gsplat, m)
     m.def(
         "intersect_tile_lidar(__torch__.torch.classes.gsplat.RowOffsetStructuredSpinningLidarModelParametersExt lidar, "
         "Tensor means2d, Tensor radii, Tensor depths, Tensor? image_ids, Tensor? gaussian_ids, int? n_images, bool "
-        "sort, bool segmented) -> (Tensor, Tensor, Tensor)"
+        "sort, bool segmented) -> (Tensor, Tensor)"
     );
 
 #if GSPLAT_BUILD_3DGS
@@ -1154,7 +1154,7 @@ TORCH_LIBRARY(gsplat, m)
         "__torch__.torch.classes.gsplat.RowOffsetStructuredSpinningLidarModelParametersExt? lidar_coeffs, "
         "__torch__.torch.classes.gsplat.BivariateWindshieldModelParameters? external_distortion_params, bool "
         "global_z_order, bool use_hit_distance, bool return_normals, int renderer_config, str? process_group_name, int "
-        "world_size) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
+        "world_size) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
         "Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, int)"
     );
 #endif
@@ -1208,7 +1208,7 @@ TORCH_LIBRARY(gsplat, m)
         "far_plane, float radius_clip, Tensor? backgrounds, bool packed, bool sparse_grad, bool absgrad, bool "
         "distloss, int? sh_degree, str render_mode, str depth_mode) -> (Tensor, Tensor, Tensor, Tensor?, Tensor, "
         "Tensor, Tensor, Tensor?, Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
-        "Tensor, Tensor, int, int, int)"
+        "Tensor, int, int, int)"
     );
 #endif
 

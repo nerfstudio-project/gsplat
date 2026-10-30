@@ -519,7 +519,7 @@ def rasterization(
         torch.Size([1, 200, 300, 3]) torch.Size([1, 200, 300, 1])
         >>> print (meta.keys())
         dict_keys(['camera_ids', 'gaussian_ids', 'radii', 'means2d', 'depths', 'conics',
-        'opacities', 'tile_width', 'tile_height', 'tiles_per_block', 'isect_ids',
+        'opacities', 'tile_width', 'tile_height', 'isect_ids',
         'flatten_ids', 'isect_offsets', 'width', 'height', 'tile_size'])
 
     """
@@ -592,7 +592,6 @@ def rasterization(
         depths,
         conics,
         projected_opacities,
-        tiles_per_block,
         isect_ids,
         flatten_ids,
         isect_offsets,
@@ -671,7 +670,6 @@ def rasterization(
         "opacities": projected_opacities,
         "tile_width": tile_width,
         "tile_height": tile_height,
-        "tiles_per_block": tiles_per_block,
         "isect_ids": isect_ids,
         "flatten_ids": flatten_ids,
         "isect_offsets": isect_offsets,
@@ -872,7 +870,7 @@ def _rasterization(
     if lidar_coeffs is not None:
         tile_width = lidar_coeffs.tiling.n_bins_azimuth
         tile_height = lidar_coeffs.tiling.n_bins_elevation
-        tiles_per_block, isect_ids, flatten_ids = isect_tiles_lidar(
+        isect_ids, flatten_ids = isect_tiles_lidar(
             lidar_coeffs,
             means2d,
             radii,
@@ -885,7 +883,7 @@ def _rasterization(
     else:
         tile_width = math.ceil(width / float(tile_size))
         tile_height = math.ceil(height / float(tile_size))
-        tiles_per_block, isect_ids, flatten_ids = isect_tiles(
+        isect_ids, flatten_ids = isect_tiles(
             means2d,
             radii,
             depths,
@@ -1089,7 +1087,6 @@ def _rasterization(
         "opacities": opacities,
         "tile_width": tile_width,
         "tile_height": tile_height,
-        "tiles_per_block": tiles_per_block,
         "isect_ids": isect_ids,
         "flatten_ids": flatten_ids,
         "isect_offsets": isect_offsets,
@@ -1476,7 +1473,7 @@ def rasterization_2dgs(
         torch.Size([1, 200, 300, 1]) torch.Size([1, 200, 300, 1])
         >>> print (meta.keys())
         dict_keys(['camera_ids', 'gaussian_ids', 'radii', 'means2d', 'depths', 'ray_transforms',
-        'opacities', 'normals', 'tile_width', 'tile_height', 'tiles_per_block', 'isect_ids',
+        'opacities', 'normals', 'tile_width', 'tile_height', 'isect_ids',
         'flatten_ids', 'isect_offsets', 'width', 'height', 'tile_size', 'n_cameras', 'render_distort',
         'gradient_2dgs'])
 
@@ -1498,7 +1495,6 @@ def rasterization_2dgs(
         ray_transforms,
         opacities,
         normals,
-        tiles_per_block,
         isect_ids,
         flatten_ids,
         isect_offsets,
@@ -1545,7 +1541,6 @@ def rasterization_2dgs(
         "normals": normals,
         "tile_width": tile_width,
         "tile_height": tile_height,
-        "tiles_per_block": tiles_per_block,
         "isect_ids": isect_ids,
         "flatten_ids": flatten_ids,
         "isect_offsets": isect_offsets,

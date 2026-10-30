@@ -1212,7 +1212,7 @@ def isect_tiles(
     opacities: Optional[
         Tensor
     ] = None,  # [..., N] or [nnz], enables AccuTile when provided
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Maps projected Gaussians to intersecting tiles.
 
     When `conics` and `opacities` are provided the kernel uses conservative ellipse intersection (AccuTile/SNUGBOX),
@@ -1237,9 +1237,6 @@ def isect_tiles(
     Returns:
         A tuple:
 
-        - **Tiles per block**. Raw intersection counts for consecutive groups of 256
-          flattened input Gaussians (including a partial final group).
-          Int64 [ceil(I * N / 256)] if packed is False, Int64 [ceil(nnz / 256)] otherwise.
         - **Intersection ids**. Each id is an 64-bit integer with the following
           information: image_id (Xc bits) | tile_id (Xt bits) | depth (32 bits).
           Xc and Xt are the maximum number of bits required to represent the image and
@@ -1249,7 +1246,7 @@ def isect_tiles(
     if packed:
         image_ids = image_ids.contiguous()
         gaussian_ids = gaussian_ids.contiguous()
-    tiles_per_block, isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile")(
+    isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile")(
         means2d.contiguous(),
         radii.contiguous(),
         depths.contiguous(),
@@ -1264,7 +1261,7 @@ def isect_tiles(
         sort,
         segmented,
     )
-    return tiles_per_block, isect_ids, flatten_ids
+    return isect_ids, flatten_ids
 
 
 @torch.no_grad()
@@ -1280,7 +1277,7 @@ def isect_tiles_lidar(
     n_images: Optional[int] = None,
     image_ids: Optional[Tensor] = None,
     gaussian_ids: Optional[Tensor] = None,
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Maps projected Gaussians to intersecting tiles.
 
     Args:
@@ -1297,9 +1294,6 @@ def isect_tiles_lidar(
     Returns:
         A tuple:
 
-        - **Tiles per block**. Raw intersection counts for consecutive groups of 256
-          flattened input Gaussians (including a partial final group).
-          Int64 [ceil(I * N / 256)] if packed is False, Int64 [ceil(nnz / 256)] otherwise.
         - **Intersection ids**. Each id is an 64-bit integer with the following
           information: image_id (Xc bits) | tile_id (Xt bits) | depth (32 bits).
           Xc and Xt are the maximum number of bits required to represent the image and
@@ -1309,9 +1303,7 @@ def isect_tiles_lidar(
     if packed:
         image_ids = image_ids.contiguous()
         gaussian_ids = gaussian_ids.contiguous()
-    tiles_per_block, isect_ids, flatten_ids = _make_lazy_cuda_func(
-        "intersect_tile_lidar"
-    )(
+    isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile_lidar")(
         lidar.to_cpp(),
         means2d.contiguous(),
         radii.contiguous(),
@@ -1322,7 +1314,7 @@ def isect_tiles_lidar(
         sort,
         segmented,
     )
-    return tiles_per_block, isect_ids, flatten_ids
+    return isect_ids, flatten_ids
 
 
 @torch.no_grad()

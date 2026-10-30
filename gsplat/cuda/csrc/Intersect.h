@@ -41,7 +41,6 @@ inline constexpr uint32_t INTERSECT_TILE_BLOCK_SIZE = 256;
 
 struct TileIntersectResult
 {
-    at::Tensor tiles_per_block; // Int64 raw counts for consecutive blocks of INTERSECT_TILE_BLOCK_SIZE inputs.
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
 };
@@ -51,16 +50,15 @@ struct TorchArgDef<TileIntersectResult>
 {
     static auto to(const TileIntersectResult &r)
     {
-        return to_torch_args(r.tiles_per_block, r.isect_ids, r.flatten_ids);
+        return to_torch_args(r.isect_ids, r.flatten_ids);
     }
 
     template<class TT>
     static TileIntersectResult from(TT &&t)
     {
         return {
-            .tiles_per_block = std::get<0>(std::forward<TT>(t)),
-            .isect_ids       = std::get<1>(std::forward<TT>(t)),
-            .flatten_ids     = std::get<2>(std::forward<TT>(t)),
+            .isect_ids   = std::get<0>(std::forward<TT>(t)),
+            .flatten_ids = std::get<1>(std::forward<TT>(t)),
         };
     }
 };
@@ -172,7 +170,7 @@ void launch_intersect_tile_kernels(
     at::optional<at::Tensor> image_offsets = c10::nullopt // [I + 1], segmented-sort boundaries written during emit
 );
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
+std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
     // inputs
     const at::Tensor means2d,                    // [..., N, 2] or [nnz, 2]
     const at::Tensor radii,                      // [..., N, 2] or [nnz, 2]

@@ -227,13 +227,13 @@ TileIntersectResult intersect_tile(
     );
 
     // First pass: count intersections per Gaussian block.
-    at::Tensor tiles_per_block
-        = at::empty({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
     int64_t n_isects;
     at::Tensor cum_tiles_per_block;
     at::Tensor offsets;
     if(n_elements)
     {
+        at::Tensor tiles_per_block
+            = at::empty({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
         launch_intersect_tile_kernel(
             // inputs
             means2d,
@@ -320,15 +320,15 @@ TileIntersectResult intersect_tile(
                 n_isects, image_n_bits, tile_n_bits, isect_ids, flatten_ids, isect_ids_sorted, flatten_ids_sorted
             );
         }
-        return {.tiles_per_block = tiles_per_block, .isect_ids = isect_ids_sorted, .flatten_ids = flatten_ids_sorted};
+        return {.isect_ids = isect_ids_sorted, .flatten_ids = flatten_ids_sorted};
     }
     else
     {
-        return {.tiles_per_block = tiles_per_block, .isect_ids = isect_ids, .flatten_ids = flatten_ids};
+        return {.isect_ids = isect_ids, .flatten_ids = flatten_ids};
     }
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_privateuseone(
+std::tuple<at::Tensor, at::Tensor> intersect_tile_privateuseone(
     const at::Tensor &means2d,                    // [..., N, 2] or [nnz, 2]
     const at::Tensor &radii,                      // [..., N, 2] or [nnz, 2]
     const at::Tensor &depths,                     // [..., N] or [nnz]
@@ -443,13 +443,13 @@ TileIntersectResult intersect_tile_lidar(
     );
 
     // First pass: count intersections per Gaussian block.
-    at::Tensor tiles_per_block
-        = at::empty({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
     int64_t n_isects;
     at::Tensor cum_tiles_per_block;
     at::Tensor offsets;
     if(n_elements)
     {
+        at::Tensor tiles_per_block
+            = at::empty({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
         launch_intersect_tile_lidar_kernel(
             // inputs
             lidar,
@@ -532,11 +532,11 @@ TileIntersectResult intersect_tile_lidar(
                 n_isects, image_n_bits, tile_n_bits, isect_ids, flatten_ids, isect_ids_sorted, flatten_ids_sorted
             );
         }
-        return {.tiles_per_block = tiles_per_block, .isect_ids = isect_ids_sorted, .flatten_ids = flatten_ids_sorted};
+        return {.isect_ids = isect_ids_sorted, .flatten_ids = flatten_ids_sorted};
     }
     else
     {
-        return {.tiles_per_block = tiles_per_block, .isect_ids = isect_ids, .flatten_ids = flatten_ids};
+        return {.isect_ids = isect_ids, .flatten_ids = flatten_ids};
     }
 #endif // !GSPLAT_BUILD_3DGUT
 }
@@ -638,8 +638,7 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_sparse(
         );
         // Scan one int64 count per block, not per Gaussian.
         cum_tiles_per_block = at::cumsum(tiles_per_block, 0, at::kLong);
-        tiles_per_block.reset();
-        n_isects = cum_tiles_per_block[-1].item<int64_t>();
+        n_isects            = cum_tiles_per_block[-1].item<int64_t>();
     }
 
     // Second pass: emit (isect_id, flatten_id) for the active-tile

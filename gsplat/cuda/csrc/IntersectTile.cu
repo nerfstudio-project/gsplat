@@ -807,7 +807,6 @@ __global__ void intersect_tile_kernel_privateuseone(
     const int64_t key_start,
     const int64_t key_end,
     const bool *__restrict__ tile_mask,
-    int64_t *__restrict__ global_tiles_per_block, // Global raw block counts, count pass only
     int64_t *__restrict__ isect_ids,
     int32_t *__restrict__ flatten_ids
 )
@@ -855,13 +854,6 @@ __global__ void intersect_tile_kernel_privateuseone(
     if(first_pass)
     {
         reduce_tile_block(tile_count, tiles_per_block);
-        if(threadIdx.x == 0)
-        {
-            atomicAdd_system(
-                reinterpret_cast<unsigned long long *>(global_tiles_per_block) + blockIdx.x,
-                static_cast<unsigned long long>(tiles_per_block[blockIdx.x])
-            );
-        }
         return;
     }
     const int64_t gaussian_offset = block_start + scan_tile_block(tile_count);
@@ -892,7 +884,7 @@ __global__ void intersect_tile_kernel_privateuseone(
     );
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
+std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
     // inputs
     const at::Tensor means2d,                    // [..., N, 2] or [nnz, 2]
     const at::Tensor radii,                      // [..., N, 2] or [nnz, 2]
@@ -924,15 +916,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
     }
 
     auto opt = depths.options();
-    at::Tensor tiles_per_block
-        = at::zeros({gsplat::ceil_div<int64_t>(n_elements, INTERSECT_TILE_BLOCK_SIZE)}, opt.dtype(at::kLong));
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
     if(n_elements == 0)
     {
         isect_ids   = at::empty({0}, opt.dtype(at::kLong));
         flatten_ids = at::empty({0}, opt.dtype(at::kInt));
-        return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
+        return std::make_tuple(isect_ids, flatten_ids);
     }
 
     const uint32_t n_tiles      = tile_width * tile_height;
@@ -997,7 +987,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
                     key_start,
                     key_end,
                     nullptr,
-                    tiles_per_block.data_ptr<int64_t>(),
                     nullptr,
                     nullptr
                 );
@@ -1041,7 +1030,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
             C10_CUDA_CHECK(cudaFreeAsync(device_cum_tiles_per_block[device_id], stream));
         }
         merge_streams();
-        return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
+        return std::make_tuple(isect_ids, flatten_ids);
     }
 
     for(const auto device_id: c10::irange(device_count))
@@ -1089,7 +1078,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
                     key_start,
                     key_end,
                     nullptr,
-                    nullptr,
                     isect_ids.data_ptr<int64_t>() + isect_offset,
                     flatten_ids.data_ptr<int32_t>() + isect_offset
                 );
@@ -1123,7 +1111,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
         }
     }
     merge_streams();
-    return std::make_tuple(tiles_per_block, isect_ids, flatten_ids);
+    return std::make_tuple(isect_ids, flatten_ids);
 }
 
 __global__ void intersect_offset_kernel(
