@@ -351,17 +351,11 @@ class Parser:
         else:
             self.exposure_values = [None] * len(image_paths)
 
-        # Check each camera's size against one of its images, and fit its
-        # intrinsics to them. The images may not be COLMAP's size divided by
-        # the factor: rounded when the factor doesn't divide it, or, in the
-        # case of tanksandtemples dataset, the intrinsics stored in COLMAP
-        # correspond to 2x upsampled images. Only the image's header is read.
-        image_of_camera = dict()
-        for camera_id, image_path in zip(self.camera_ids, self.image_paths):
-            image_of_camera.setdefault(camera_id, image_path)
+        # load one image to check the size. In the case of tanksandtemples dataset, the
+        # intrinsics stored in COLMAP corresponds to 2x upsampled images.
+        image_of_camera = dict(zip(self.camera_ids, self.image_paths))
         for camera_id, K in self.Ks_dict.items():
-            with Image.open(image_of_camera[camera_id]) as image:
-                actual_width, actual_height = image.size
+            actual_width, actual_height = Image.open(image_of_camera[camera_id]).size
             colmap_width, colmap_height = self.imsize_dict[camera_id]
             K[0, :] *= actual_width / colmap_width
             K[1, :] *= actual_height / colmap_height
