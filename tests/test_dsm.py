@@ -9,7 +9,14 @@ import numpy as np
 import pytest
 import torch
 
-from gsplat.dsm import LonLatHeightGrid, dsm_seed_points, height_mae, load_height_grid
+from gsplat.dsm import (
+    LonLatHeightGrid,
+    cop30_tile_names,
+    dsm_seed_points,
+    fetch_cop30_hae,
+    height_mae,
+    load_height_grid,
+)
 from gsplat.rpc import enu_to_geodetic, geodetic_to_enu
 
 
@@ -142,3 +149,65 @@ def test_load_height_grid_reads_the_cell_under_the_origin(tmp_path: Path) -> Non
     assert float(height_mae(means, origin, grid)) == pytest.approx(0.0, abs=1e-2)
     outside = torch.tensor([[1.0e6, 1.0e6, 17.0]], dtype=torch.float64)
     assert float(height_mae(outside, origin, grid)) == 0.0
+
+
+def test_cop30_tiles_and_stubbed_geoid_shift(tmp_path: Path) -> None:
+    one = cop30_tile_names(-77.06, -77.01, 38.86, 38.90)
+    assert one == ["Copernicus_DSM_COG_10_N38_00_W078_00_DEM"]
+    crossed = cop30_tile_names(-77.2, -76.8, 38.86, 38.90)
+    assert "Copernicus_DSM_COG_10_N38_00_W078_00_DEM" in crossed
+    assert "Copernicus_DSM_COG_10_N38_00_W077_00_DEM" in crossed
+
+    def download(url: str, destination: Path) -> None:
+        import rasterio
+        from rasterio.transform import from_origin
+
+        values = np.full((100, 100), 100.0, dtype=np.float32)
+        transform = from_origin(-77.2, 39.0, 0.002, 0.002)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(
+            destination,
+            "w",
+            driver="GTiff",
+            height=100,
+            width=100,
+            count=1,
+            dtype="float32",
+            crs="EPSG:4326",
+            transform=transform,
+        ) as dst:
+            dst.write(values, 1)
+
+    def shift(longitude, latitude, orthometric):
+        return np.asarray(orthometric, dtype=np.float64) + 30.0
+
+    origin = _origin(-77.05, 38.87)
+    mosaic = fetch_cop30_hae(
+        origin,
+        500.0,
+        500.0,
+        tmp_path / "cache",
+        download=download,
+        shift=shift,
+    )
+    import rasterio
+
+    with rasterio.open(mosaic) as source:
+        data = source.read(1)
+    assert np.nanmax(data) == pytest.approx(130.0)
+    assert mosaic.name == "cop30_hae.tif"
+
+    def broken(longitude, latitude, orthometric):
+        raise RuntimeError("missing geoid")
+
+    failed = tmp_path / "failed"
+    with pytest.raises(RuntimeError, match="missing geoid"):
+        fetch_cop30_hae(
+            origin,
+            500.0,
+            500.0,
+            failed,
+            download=download,
+            shift=broken,
+        )
+    assert not (failed / "cop30_hae.tif").exists()

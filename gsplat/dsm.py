@@ -371,12 +371,140 @@ def dsm_seed_points(
     )
 
 
+def cop30_tile_names(
+    lon_min: float, lon_max: float, lat_min: float, lat_max: float
+) -> list[str]:
+    """Public GLO-30 COG names covering a longitude/latitude box.
+
+    Each name is the southwest corner of a 1 degree tile, for example
+    ``Copernicus_DSM_COG_10_N38_00_W078_00_DEM``.
+    """
+
+    if lon_min >= lon_max or lat_min >= lat_max:
+        raise ValueError("The longitude/latitude box is empty")
+    names = []
+    lat0 = math.floor(lat_min)
+    lat1 = math.floor(lat_max - 1e-12)
+    lon0 = math.floor(lon_min)
+    lon1 = math.floor(lon_max - 1e-12)
+    for lat in range(lat0, lat1 + 1):
+        for lon in range(lon0, lon1 + 1):
+            names.append(
+                "Copernicus_DSM_COG_10_"
+                f"{_axis_tag(lat, 'N', 'S', 2)}_00_"
+                f"{_axis_tag(lon, 'E', 'W', 3)}_00_DEM"
+            )
+    return names
 
 
+def cop30_tile_url(name: str) -> str:
+    """HTTPS URL of one public Copernicus GLO-30 COG."""
+
+    return f"{COP30_BUCKET}/{name}/{name}.tif"
 
 
+def shift_egm2008_to_hae(
+    longitude: np.ndarray, latitude: np.ndarray, orthometric: np.ndarray
+) -> np.ndarray:
+    """Convert EGM2008 orthometric metres to WGS84 ellipsoidal metres.
+
+    Raises if the PROJ EGM2008 grid is missing. Orthometric heights are not
+    returned in that case.
+    """
+
+    try:
+        from pyproj import Transformer
+    except ImportError as exc:
+        raise ImportError(
+            "pyproj is required to shift Copernicus heights to ellipsoidal height. "
+            'Install it with pip install "gsplat[satellite]".'
+        ) from exc
+    try:
+        transformer = Transformer.from_crs(
+            "EPSG:4326+3855",
+            "EPSG:4979",
+            always_xy=True,
+            only_best=True,
+        )
+        _lon, _lat, hae = transformer.transform(longitude, latitude, orthometric)
+    except Exception as exc:
+        raise RuntimeError(
+            "The EGM2008 geoid grid is not available to PROJ, so Copernicus "
+            "orthometric heights cannot be shifted to ellipsoidal height. "
+            "Install that PROJ grid and retry. Training will not use the "
+            "orthometric heights."
+        ) from exc
+    return np.asarray(hae, dtype=np.float64)
 
 
+def fetch_cop30_hae(
+    origin: Float[Tensor, "3"],
+    east_m: float,
+    north_m: float,
+    cache_dir: str | Path,
+    *,
+    download: Callable[[str, Path], None] | None = None,
+    shift: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
+) -> Path:
+    """Download the GLO-30 tiles over the scene box and cache an HAE mosaic.
+
+    The mosaic is ``cache_dir/cop30_hae.tif``. A later call reuses that file.
+    ``download`` and ``shift`` replace the network fetch and the geoid shift
+    in tests. The default shift refuses to continue when the geoid grid is
+    missing.
+    """
+
+    import rasterio
+    from rasterio.merge import merge
+    from rasterio.transform import from_origin
+
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    mosaic_path = cache / "cop30_hae.tif"
+    if mosaic_path.is_file():
+        return mosaic_path
+    lon_min, lon_max, lat_min, lat_max = scene_lonlat_bounds(origin, east_m, north_m)
+    names = cop30_tile_names(lon_min, lon_max, lat_min, lat_max)
+    fetch = download or _download_url
+    convert = shift or shift_egm2008_to_hae
+    shifted_paths = []
+    for name in names:
+        destination = cache / f"{name}.tif"
+        if not destination.is_file():
+            fetch(cop30_tile_url(name), destination)
+        shifted_paths.append(
+            _shift_raster(destination, cache / f"{name}_hae.tif", convert)
+        )
+    datasets = [rasterio.open(path) for path in shifted_paths]
+    try:
+        mosaic, transform = merge(
+            datasets,
+            bounds=(lon_min, lat_min, lon_max, lat_max),
+            nodata=np.nan,
+        )
+    finally:
+        for dataset in datasets:
+            dataset.close()
+    height = mosaic[0].astype(np.float32)
+    if height.size == 0 or min(height.shape) == 0:
+        raise ValueError("The Copernicus mosaic does not cover the scene box")
+    profile = {
+        "driver": "GTiff",
+        "height": height.shape[0],
+        "width": height.shape[1],
+        "count": 1,
+        "dtype": "float32",
+        "crs": "EPSG:4326",
+        "transform": transform
+        if transform is not None
+        else from_origin(lon_min, lat_max, 1 / 3600, 1 / 3600),
+        "nodata": np.nan,
+        "compress": "lzw",
+    }
+    with rasterio.open(mosaic_path, "w", **profile) as dst:
+        dst.write(height, 1)
+        dst.set_band_description(1, "ellipsoidal_height_m")
+    return mosaic_path
 
 
 
@@ -408,6 +536,10 @@ def _apply_affine(transform: Any, xs: Any, ys: Any) -> tuple[np.ndarray, np.ndar
     )
 
 
+def _axis_tag(value: int, positive: str, negative: str, width: int) -> str:
+    if value < 0:
+        return f"{negative}{abs(value):0{width}d}"
+    return f"{positive}{value:0{width}d}"
 
 
 def _valid_heights(data: np.ndarray, nodata: float | None) -> np.ndarray:
@@ -417,8 +549,51 @@ def _valid_heights(data: np.ndarray, nodata: float | None) -> np.ndarray:
     return valid
 
 
+def _download_url(url: str, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    urlretrieve(url, destination)
 
 
+def _shift_raster(
+    source_path: Path,
+    destination: Path,
+    shift: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
+) -> Path:
+    import rasterio
+    from rasterio.crs import CRS
+    from rasterio.warp import transform as transform_coordinates
+
+    with rasterio.open(source_path) as source:
+        data = source.read(1).astype(np.float64)
+        valid = _valid_heights(data, source.nodata)
+        height, width = data.shape
+        row_grid, col_grid = np.indices((height, width))
+        xs, ys = _apply_affine(source.transform, col_grid + 0.5, row_grid + 0.5)
+        longitude = np.broadcast_to(
+            np.asarray(xs, dtype=np.float64), (height, width)
+        ).copy()
+        latitude = np.broadcast_to(
+            np.asarray(ys, dtype=np.float64), (height, width)
+        ).copy()
+        if source.crs is not None and source.crs.to_epsg() != 4326:
+            flat_lon, flat_lat = transform_coordinates(
+                source.crs,
+                CRS.from_epsg(4326),
+                longitude.ravel().tolist(),
+                latitude.ravel().tolist(),
+            )
+            longitude = np.asarray(flat_lon, dtype=np.float64).reshape(height, width)
+            latitude = np.asarray(flat_lat, dtype=np.float64).reshape(height, width)
+        shifted = np.full_like(data, np.nan)
+        if np.any(valid):
+            shifted[valid] = shift(longitude[valid], latitude[valid], data[valid])
+        profile = source.profile.copy()
+        profile.update(dtype="float32", nodata=np.nan, compress="lzw", count=1)
+        profile.pop("blockxsize", None)
+        profile.pop("blockysize", None)
+    with rasterio.open(destination, "w", **profile) as dst:
+        dst.write(shifted.astype(np.float32), 1)
+    return destination
 
 
 def _scene_window(

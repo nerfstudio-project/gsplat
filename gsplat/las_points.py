@@ -39,6 +39,7 @@ from .rpc import geodetic_to_enu
 # ASPRS low noise (7) and high noise (18). Withheld is a classification flag.
 NOISE_CLASSES = frozenset({7, 18})
 WITHHELD_FLAG = 0x04
+GEOID18_GRID = "us_noaa_g2018u0.tif"
 _CHUNK = 1_000_000
 # Header rejection uses the longitude/latitude rectangle, which is slightly
 # larger than the ENU box, plus this pad so a tile on the edge is not skipped.
@@ -290,6 +291,15 @@ def _ellipsoidal_height(
 
     if vertical is None or _is_ellipsoidal(vertical):
         return np.asarray(orthometric, dtype=np.float64)
+    name = f"{vertical.name} {wkt}".lower()
+    if "geoid18" in name or "geoid 18" in name:
+        grid = _find_grid(GEOID18_GRID)
+        if grid is None:
+            raise FileNotFoundError(
+                "NAVD88 GEOID18 heights need the PROJ grid "
+                f"{GEOID18_GRID} on the PROJ data path."
+            )
+        return _apply_geoid18(grid, longitude, latitude, orthometric)
     raise ValueError(
         f"Vertical datum {vertical.name!r} has no ellipsoidal-height shift. "
         "An ellipsoidal LAS file, or NAVD88 GEOID18, can be read."
@@ -301,8 +311,36 @@ def _is_ellipsoidal(vertical) -> bool:
     return "ellipsoidal" in name or "ellipsoid" in name
 
 
+def _find_grid(name: str) -> Path | None:
+    from pyproj import datadir
+
+    candidates = [Path(datadir.get_data_dir()) / name]
+    for key in ("PROJ_DATA", "PROJ_LIB"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        for part in raw.split(os.pathsep):
+            candidates.append(Path(part) / name)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
+def _apply_geoid18(grid: Path, longitude, latitude, orthometric) -> np.ndarray:
+    """Add the GEOID18 undulation. Ellipsoidal height is orthometric height plus N."""
+
+    from pyproj import Transformer
+
+    pipeline = (
+        "+proj=pipeline "
+        "+step +proj=unitconvert +xy_in=deg +xy_out=rad "
+        f"+step +proj=vgridshift +grids={grid} +multiplier=1 "
+        "+step +proj=unitconvert +xy_in=rad +xy_out=deg"
+    )
+    transformer = Transformer.from_pipeline(pipeline)
+    _lon, _lat, height = transformer.transform(longitude, latitude, orthometric)
+    return np.asarray(height, dtype=np.float64)
 
 
 def _reservoir(

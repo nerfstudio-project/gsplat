@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 
 import numpy as np
+import pytest
 import torch
 
 from gsplat.las_points import las_seed_points
@@ -17,6 +18,15 @@ WGS84 = (
     'PRIMEM["Greenwich",0],'
     'UNIT["degree",0.0174532925199433],'
     'AXIS["Lon",EAST],AXIS["Lat",NORTH]]'
+)
+
+GEOID18 = (
+    'COMPD_CS["sample + NAVD88 height - Geoid18 (Meters)",'
+    + WGS84
+    + ","
+    + 'VERT_CS["NAVD88 height - Geoid18 (Meters)",'
+    'VERT_DATUM["North American Vertical Datum 1988",2005],'
+    'UNIT["metre",1],AXIS["Up",UP]]]'
 )
 
 
@@ -124,3 +134,17 @@ def test_count_above_the_tile_returns_every_point(tmp_path: Path):
         tmp_path, torch.tensor([0.0, 0.0, 0.0]), 20_000, 20_000, count=10, seed=1
     )
     assert points.shape == (2, 3)
+
+
+def test_geoid18_without_the_grid_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _write_las(
+        tmp_path / "ortho.las",
+        np.array([[0.0, 0.0, 5.0]]),
+        np.array([2], dtype=np.uint8),
+        wkt=GEOID18,
+    )
+    monkeypatch.setattr("gsplat.las_points._find_grid", lambda _name: None)
+    with pytest.raises(FileNotFoundError, match="us_noaa_g2018u0.tif"):
+        las_seed_points(tmp_path, torch.tensor([0.0, 0.0, 0.0]), 20_000, 20_000)
