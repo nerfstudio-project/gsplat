@@ -93,7 +93,10 @@ from .losses import (
     torch_ssim_loss,
     total_variation_loss,
 )
-from .losses_fused import FusedGaussianLosses
+from .losses_fused import (
+    FusedGaussianLosses,
+    stage_image_for_rendering,
+)
 from .strategy import DefaultStrategy, MCMCStrategy, Strategy
 from .version import __version__
 from .cuda._lidar import (
@@ -161,6 +164,7 @@ __all__ = [
     "has_losses",
     "has_reloc",
     "FusedGaussianLosses",
+    "stage_image_for_rendering",
     "gaussian_scale_reg",
     "gaussian_density_reg",
     "gaussian_z_scale_reg",

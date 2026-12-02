@@ -21,6 +21,7 @@ import torch
 from torch import Tensor
 
 from gsplat.cuda._wrapper import has_losses
+from gsplat.cuda._wrapping_loss import stage_image_for_rendering
 from gsplat.losses import (
     gaussian_density_reg,
     gaussian_scale_reg,
