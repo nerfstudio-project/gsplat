@@ -114,6 +114,7 @@ from .losses import (
 from .losses_fused import (
     FusedGaussianLosses,
     stage_image_for_rendering,
+    fused_wrapping_loss,
 )
 from .strategy import DefaultStrategy, MCMCStrategy, Strategy
 from .version import __version__
@@ -199,6 +200,7 @@ __all__ = [
     "has_reloc",
     "FusedGaussianLosses",
     "stage_image_for_rendering",
+    "fused_wrapping_loss",
     "gaussian_scale_reg",
     "gaussian_density_reg",
     "gaussian_z_scale_reg",

@@ -98,6 +98,7 @@ def _ensure_autograd_registrations() -> None:
     global _AUTOGRAD_REGISTRATIONS_DONE
     if _AUTOGRAD_REGISTRATIONS_DONE:
         return
+    from ._wrapping_loss import RegisterFusedWrappingLoss
     from ._ray_sampling import RegisterSampleRays
     from ._wrapping_images import (
         RegisterRasterizeToPixels3DGSMedianDepth,
@@ -105,6 +106,7 @@ def _ensure_autograd_registrations() -> None:
     )
     from ._shortest_axis import RegisterShortestAxisNormals
 
+    _register_autograd(RegisterFusedWrappingLoss)
     _register_autograd(RegisterSampleRays)
     _register_autograd(RegisterSurfaceNormals)
     _register_autograd(RegisterShortestAxisNormals)
