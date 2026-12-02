@@ -124,6 +124,11 @@ from .losses_fused import (
     fused_wrapping_loss,
 )
 from .strategy import DefaultStrategy, MCMCStrategy, Strategy
+from .init_utils import (
+    median_projected_color,
+    plane_sweep_seeds,
+    seed_gaussian_attributes,
+)
 from .version import __version__
 from .cuda._lidar import (
     compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
@@ -160,6 +165,9 @@ __all__ = [
     "sun_shadow_factor",
     "apply_in_shadow_color",
     "sun_direction_enu",
+    "plane_sweep_seeds",
+    "median_projected_color",
+    "seed_gaussian_attributes",
     "rasterization_inria_wrapper",
     "spherical_harmonics",
     "spherical_harmonics_l0",
