@@ -3,12 +3,13 @@
 
 """RPC geometry, fused projection, and expected-depth rendering contracts."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
 
 import pytest
 import torch
 
+from gsplat.cuda._rpc_projection import rpc_projection
 from gsplat.rpc import (
     approximate_pinhole,
     ecef_to_geodetic,
@@ -226,3 +227,204 @@ def test_rpc_rejects_non_positive_scale():
     }
     with pytest.raises(ValueError, match="scales"):
         rpc_from_mapping(mapping)
+
+
+# Fused projection and render parameters
+
+
+def camera(*, device="cpu", requires_grad=False):
+    rpc = _identity_rpc()
+    generator = torch.Generator().manual_seed(791)
+    # Every coefficient contributes, including cross terms and denominators.
+    rpc = replace(
+        rpc,
+        **{
+            name: getattr(rpc, name)
+            + torch.randn(20, generator=generator, dtype=torch.float64) * 0.025
+            for name in ("samp_num", "samp_den", "line_num", "line_den")
+        },
+    )
+
+    return replace(
+        rpc,
+        **{
+            field.name: getattr(rpc, field.name)
+            .to(device)
+            .clone()
+            .requires_grad_(requires_grad)
+            for field in fields(rpc)
+        },
+    )
+
+
+def reference(means, covariance, rpc, origin, blur=0.3):
+    pixels, jacobian = rpc_project_enu(rpc, means, origin, jacobian=True)
+    projected = jacobian @ covariance.double() @ jacobian.transpose(-1, -2)
+    projected = projected + blur * torch.eye(
+        2, device=means.device, dtype=torch.float64
+    )
+    return pixels, projected, enu_to_geodetic(means, origin)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize(
+    "count,train_camera,outputs",
+    [
+        # Empty and single-point partitions, plus an uneven row count.
+        *[
+            (count, train_camera, (0, 1, 2))
+            for count in (0, 1, 257)
+            for train_camera in (False, True)
+        ],
+        # Missing upstream gradients exercise distinct backward kernel paths.
+        *[
+            (257, train_camera, (output,))
+            for train_camera in (False, True)
+            for output in range(3)
+        ],
+    ],
+)
+def test_fused_rpc_values_and_gradients(count, train_camera, outputs):
+    gpu_device = torch.device("cuda:0")
+    generator = torch.Generator().manual_seed(19)
+    means_cpu = torch.randn(count, 6, generator=generator)[:, ::2] * 100
+    means_cpu[:, 2] *= 0.1
+    # Nonsymmetric, strided covariances exercise the full VJP and input copies.
+    cov_cpu = torch.randn(count, 3, 6, generator=generator)[:, :, ::2]
+    ref_means = means_cpu.detach().requires_grad_()
+    ref_cov = cov_cpu.detach().requires_grad_()
+    ref_rpc = camera(requires_grad=train_camera)
+    ref_origin = torch.tensor(
+        [10.0, 20.0, 100.0], dtype=torch.float64, requires_grad=train_camera
+    )
+    means = means_cpu.to(gpu_device).detach().requires_grad_()
+    covariance = cov_cpu.to(gpu_device).detach().requires_grad_()
+    # CPU camera leaves also verify gradients through camera uploads.
+    rpc = camera(requires_grad=train_camera)
+    origin = ref_origin.detach().to(gpu_device).requires_grad_(train_camera)
+    expected = reference(ref_means, ref_cov, ref_rpc, ref_origin)
+    actual = rpc_projection(means, covariance, rpc, origin, 0.3)
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a.cpu(), e, atol=2e-8, rtol=2e-9)
+
+    names = ["means", "covariance"]
+    ref_leaves, leaves = [ref_means, ref_cov], [means, covariance]
+    if train_camera:
+        names += [field.name for field in fields(rpc)] + ["origin"]
+        ref_leaves += [getattr(ref_rpc, field.name) for field in fields(rpc)] + [
+            ref_origin
+        ]
+        leaves += [getattr(rpc, field.name) for field in fields(rpc)] + [origin]
+    weights = [
+        torch.randn(expected[i].shape, generator=generator, dtype=torch.float64)
+        for i in outputs
+    ]
+    ref_grads = torch.autograd.grad(
+        [expected[i] for i in outputs], ref_leaves, weights, allow_unused=True
+    )
+    grads = torch.autograd.grad(
+        [actual[i] for i in outputs],
+        leaves,
+        [w.to(gpu_device) for w in weights],
+        allow_unused=True,
+    )
+    for name, a, e, leaf in zip(names, grads, ref_grads, ref_leaves):
+        if e is None:
+            e = torch.zeros_like(leaf)
+        atol = 2e-7 if name in ("means", "covariance") else 2e-6
+        torch.testing.assert_close(
+            a.cpu(), e, atol=atol, rtol=2e-7, msg=lambda msg: f"{name}: {msg}"
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("error", ["pole", "denominator"])
+def test_fused_rpc_domain_errors(error):
+    gpu_device = torch.device("cuda:0")
+    rpc = camera()
+    origin = torch.tensor([10.0, 20.0, 100.0], dtype=torch.float64)
+    if error == "pole":
+        origin = torch.tensor([0.0, 90.0, 0.0], dtype=torch.float64)
+        message = "Longitude is singular"
+    else:
+        rpc = replace(rpc, samp_den=torch.zeros(20, dtype=torch.float64))
+        message = "RPC denominator is too close"
+    with pytest.raises(ValueError, match=message):
+        rpc_projection(
+            torch.zeros(1, 3, device=gpu_device),
+            torch.eye(3, device=gpu_device)[None],
+            rpc,
+            origin,
+            0.3,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_fused_rpc_camera_finite_differences():
+    gpu_device = torch.device("cuda:0")
+    rpc = camera(device=gpu_device, requires_grad=True)
+    means = torch.tensor([[15.0, -27.0, 4.0], [-40.0, 8.0, -3.0]], device=gpu_device)
+    covariance = torch.tensor(
+        [[[3.0, 0.2, 0.1], [0.2, 2.0, 0.3], [0.1, 0.3, 1.0]]],
+        device=gpu_device,
+        dtype=torch.float32,
+    ).repeat(2, 1, 1)
+    origin = torch.tensor([10.0, 20.0, 100.0], device=gpu_device, dtype=torch.float64)
+    names = [field.name for field in fields(rpc)]
+
+    def evaluate(*values):
+        return rpc_projection(
+            means, covariance, replace(rpc, **dict(zip(names, values))), origin, 0.3
+        )[:2]
+
+    assert torch.autograd.gradcheck(
+        evaluate,
+        tuple(getattr(rpc, name) for name in names),
+        eps=1e-6,
+        atol=2e-5,
+        rtol=2e-4,
+        fast_mode=True,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_fused_rpc_origin_and_position_finite_differences():
+    gpu_device = torch.device("cuda:0")
+    rpc = camera()
+    means = torch.tensor(
+        [[15.0, -27.0, 4.0], [-40.0, 8.0, -3.0]],
+        device=gpu_device,
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    covariance = torch.eye(3, device=gpu_device)[None].repeat(2, 1, 1)
+    origin = torch.tensor(
+        [10.0, 20.0, 100.0], device=gpu_device, dtype=torch.float64, requires_grad=True
+    )
+
+    def evaluate(points, center):
+        pixels, projected, _ = rpc_projection(points, covariance, rpc, center, 0.3)
+        return pixels.square().sum() * 0.01 + projected.sum()
+
+    gradients = torch.autograd.grad(evaluate(means, origin), (means, origin))
+    for leaf, analytical in zip((means, origin), gradients):
+        for index in range(leaf.numel()):
+            # Degree perturbations must stay local; metre perturbations must
+            # exceed ECEF roundoff and be exact for these float32 positions.
+            step = 1e-6 if leaf is origin and index < 2 else 1 / 64
+            delta = torch.zeros_like(leaf)
+            delta.reshape(-1)[index] = step
+            with torch.no_grad():
+                if leaf is origin:
+                    numerical = (
+                        evaluate(means, origin + delta)
+                        - evaluate(means, origin - delta)
+                    ) / (2 * step)
+                else:
+                    numerical = (
+                        evaluate(means + delta, origin)
+                        - evaluate(means - delta, origin)
+                    ) / (2 * step)
+            torch.testing.assert_close(
+                analytical.reshape(-1)[index].double(), numerical, atol=2e-5, rtol=2e-4
+            )

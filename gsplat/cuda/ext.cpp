@@ -1041,6 +1041,18 @@ TORCH_LIBRARY(gsplat, m)
         "sort, bool segmented) -> (Tensor, Tensor)"
     );
 
+#if GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+    m.def(
+        "rpc_projection(Tensor means, Tensor covariance, Tensor camera, Tensor origin, float blur) -> (Tensor, Tensor, "
+        "Tensor, Tensor)"
+    );
+    m.def(
+        "rpc_projection_bwd(Tensor means, Tensor covariance, Tensor camera, Tensor origin, Tensor coordinates, Tensor? "
+        "grad_pixels, Tensor? grad_projected, Tensor? grad_coordinates, bool camera_gradient, bool origin_gradient) -> "
+        "(Tensor, Tensor, Tensor, Tensor)"
+    );
+#endif
+
 #if GSPLAT_BUILD_3DGS
     m.def(
         "projection_ewa_simple(Tensor means, Tensor covars, Tensor Ks, int width, int height, int camera_model) -> "
@@ -1344,8 +1356,8 @@ TORCH_LIBRARY_IMPL(gsplat, PrivateUse1, m)
     gsplat::register_intersect_privateuseone_impl(m);
     gsplat::register_spherical_harmonics_privateuseone_impl(m);
 
-#if GSPLAT_BUILD_3DGS
     gsplat::register_projection_privateuseone_impl(m);
+#if GSPLAT_BUILD_3DGS
     gsplat::register_rasterization_privateuseone_impl(m);
 #endif
 
