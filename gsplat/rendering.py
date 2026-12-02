@@ -1713,16 +1713,138 @@ def rasterization_2dgs_inria_wrapper(
     return (render_colors, render_alphas), meta
 
 
+def oriented_normals(direction: Tensor, sign: Tensor) -> Tensor:
+    """``tanh(sign)`` times a unit direction, the Gaussian Wrapping normal.
+
+    ``direction`` is ``[N, 3]`` and ``sign`` is ``[N]``. The result is not a
+    unit vector; the loss normalizes the alpha blend, not each Gaussian.
+    """
+
+    if direction.shape[-1] != 3:
+        raise ValueError(f"direction must end in 3, got {tuple(direction.shape)}")
+    return torch.tanh(sign)[..., None] * F.normalize(direction, dim=-1)
 
 
+def _linear_scales_to_covar(quats: Tensor, scales: Tensor) -> Tensor:
+    if (
+        quats.device.type in ("cuda", "dgx", "privateuseone")
+        and quats.dtype == scales.dtype == torch.float32
+    ):
+        from .cuda._wrapper import quat_scale_to_covar_preci
+
+        covars, _ = quat_scale_to_covar_preci(quats, scales, compute_preci=False)
+        return covars
+
+    from .utils import normalized_quat_to_rotmat
+
+    rotation = normalized_quat_to_rotmat(F.normalize(quats, dim=-1))
+    factor = rotation * scales[..., None, :]
+    return factor @ factor.transpose(-1, -2)
 
 
+def _sample_ray_texture(rays: Tensor, pixels: Tensor) -> Tensor:
+    """Sample an ``[H, W, 6]`` ray image, retaining interleaved origin/direction."""
+
+    from .cuda._ray_sampling import sample_rays
+
+    return sample_rays(rays[None].float(), pixels.reshape(1, -1, 2)).reshape(
+        *pixels.shape[:-1], 6
+    )
 
 
+def project_pinhole_gaussians(
+    means: Tensor,
+    quats: Tensor,
+    scales: Tensor,
+    viewmat: Tensor,
+    K: Tensor,
+    *,
+    ortho: bool = False,
+    blur_variance: float = 0.3,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Project metric Gaussians with a pinhole or orthographic camera.
+
+    ``viewmat`` is world-to-camera. The Jacobian is in pixels per world unit,
+    and ``blur_variance`` is added to the 2D covariance as ``blur * I``.
+    Returns means2d, cov2d, depth, and the camera forward direction in world.
+    """
+
+    if viewmat.shape[-2:] != (4, 4) or K.shape[-2:] != (3, 3):
+        raise ValueError("viewmat must be [4, 4] and K must be [3, 3]")
+    rotation = viewmat[:3, :3]
+    translation = viewmat[:3, 3]
+    camera = means @ rotation.T + translation
+    depth = camera[:, 2].clamp(min=1e-6)
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    if ortho:
+        means2d = torch.stack((fx * camera[:, 0] + cx, fy * camera[:, 1] + cy), dim=-1)
+        jac_cam = means.new_zeros(means.shape[0], 2, 3)
+        jac_cam[:, 0, 0] = fx
+        jac_cam[:, 1, 1] = fy
+    else:
+        means2d = torch.stack(
+            (fx * camera[:, 0] / depth + cx, fy * camera[:, 1] / depth + cy), dim=-1
+        )
+        jac_cam = means.new_zeros(means.shape[0], 2, 3)
+        jac_cam[:, 0, 0] = fx / depth
+        jac_cam[:, 1, 1] = fy / depth
+        jac_cam[:, 0, 2] = -fx * camera[:, 0] / depth.square()
+        jac_cam[:, 1, 2] = -fy * camera[:, 1] / depth.square()
+    jacobian = jac_cam @ rotation
+    cov3d = _linear_scales_to_covar(quats, scales)
+    cov2d = jacobian @ cov3d @ jacobian.transpose(-1, -2)
+    eye = torch.eye(2, device=means.device, dtype=cov2d.dtype)
+    cov2d = cov2d + blur_variance * eye
+    forward = rotation[2]
+    return means2d, cov2d, depth, forward
 
 
+def project_rpc_gaussians(
+    means: Tensor,
+    quats: Tensor,
+    scales: Tensor,
+    rpc,
+    origin: Tensor,
+    rays: Tensor,
+    *,
+    blur_variance: float = 0.3,
+    height_range: Optional[tuple[float, float]] = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Analytic RPC Jacobian in ENU metres, then a 2D covariance.
+
+    Depth is the orthogonal projection of the point onto the per-pixel ray
+    ``origin + t * direction``. Returns means2d, cov2d, depth, a mask of
+    Gaussians inside the height bank with non-negative depth, and detached
+    sampled ray directions for normal orientation.
+
+    Means, quaternions, and scales use float32 storage. Geodetic conversion,
+    RPC projection, and covariance propagation use fused float64 arithmetic
+    for a single camera, including camera/origin gradients.
+    """
+
+    from .cuda._rpc_projection import rpc_projection
+    from .cuda._rpc_render_parameters import rpc_render_parameters
+
+    cov3d = _linear_scales_to_covar(quats, scales)
+    pixels, cov2d, geodetic = rpc_projection(means, cov3d, rpc, origin, blur_variance)
+    samples = _sample_ray_texture(rays, pixels)
+    pixels, cov2d, depths, valid = rpc_render_parameters(
+        means, pixels, cov2d, samples, geodetic, height_range
+    )
+    return (
+        pixels,
+        cov2d,
+        depths,
+        valid,
+        samples[..., 3:].detach(),
+    )
 
 
+def face_axis_normals(axis_normals: Tensor, view_direction: Tensor) -> Tensor:
+    """Flip shortest-axis normals so they point back toward the camera."""
+
+    facing = (axis_normals * view_direction).sum(dim=-1, keepdim=True) > 0
+    return torch.where(facing, -axis_normals, axis_normals)
 
 
 def wrapping_surface_normals(
@@ -1751,3 +1873,117 @@ def wrapping_surface_normals(
 
     normals = depth_to_normal(depth[..., None], camtoworlds, Ks)
     return normals, normals.norm(dim=-1) > 0
+
+
+def wrapping_rasterization(
+    means: Tensor,
+    quats: Tensor,
+    scales: Tensor,
+    opacities: Tensor,
+    colors: Tensor,
+    width: int,
+    height: int,
+    *,
+    viewmats: Optional[Tensor] = None,
+    Ks: Optional[Tensor] = None,
+    camera_model: CameraModel = "pinhole",
+    rpc=None,
+    origin: Optional[Tensor] = None,
+    rays: Optional[Tensor] = None,
+    normal_direction: Optional[Tensor] = None,
+    normal_sign: Optional[Tensor] = None,
+    height_range: Optional[tuple[float, float]] = None,
+    blur_variance: float = 0.3,
+) -> tuple[Tensor, Tensor, dict[str, Tensor | int]]:
+    """Project Gaussians and composite them with the median-depth CUDA op.
+
+    Pass ``rpc``, ``origin``, and ``rays`` for a metric-ENU satellite view.
+    Pass ``viewmats`` and ``Ks`` for a pinhole or orthographic gsplat camera.
+    Fisheye, ftheta, and lidar views project with the existing camera code and
+    then call :func:`gsplat.cuda._wrapper.rasterize_to_pixels_3dgs_median_depth`; this function
+    does not change :func:`rasterization`. ``scales`` and ``opacities`` are
+    the activated values. Normals are optional and default to zero, which is
+    the RGB-only path.
+
+    AccuTile provides opacity-aware ellipse tile binning, using the
+    same 2D Gaussian as the compositor. It can include tails omitted by the
+    legacy 3-sigma boxes. RPC eval3d rendering uses separate padded bounds.
+
+    Returns ``(render_colors, render_alphas, info)`` for one view in NHWC.
+    Colors have shape [1, height, width, C] and alphas [1, height, width, 1].
+    In ``info``, depth and pixel-ID maps have shape [1, height, width, 1],
+    and normal maps have shape [1, height, width, 3]. Gaussian attributes and
+    intersection metadata retain their existing shapes. RGB with three channels
+    and rendered normals remain views of the compositor's storage; scalar maps
+    and grayscale RGB use contiguous image storage.
+    """
+
+    from .cuda._wrapper import rasterize_to_pixels_3dgs_median_depth
+
+    if normal_direction is None or normal_sign is None:
+        normals = means.new_zeros(means.shape[0], 3)
+    else:
+        normals = oriented_normals(normal_direction, normal_sign)
+    axis_normals = shortest_axis_normals(quats, scales)
+    if rpc is not None:
+        if origin is None or rays is None:
+            raise ValueError("RPC wrapping needs an ENU origin and a ray image")
+        means2d, cov2d, depths, valid, directions = project_rpc_gaussians(
+            means,
+            quats,
+            scales,
+            rpc,
+            origin,
+            rays,
+            blur_variance=blur_variance,
+            height_range=height_range,
+        )
+        axis_normals = face_axis_normals(
+            axis_normals, directions.to(dtype=axis_normals.dtype)
+        )
+        opacities = opacities * valid.to(dtype=opacities.dtype)
+    else:
+        if viewmats is None or Ks is None:
+            raise ValueError("Camera wrapping needs viewmats and Ks, or an RPC")
+        if camera_model not in ("pinhole", "ortho"):
+            raise ValueError(
+                f"wrapping_rasterization projects pinhole and ortho. For {camera_model}, "
+                "project with the existing gsplat camera and call rasterize_to_pixels_3dgs_median_depth."
+            )
+        view = viewmats.reshape(-1, 4, 4)[0]
+        intrinsics = Ks.reshape(-1, 3, 3)[0]
+        means2d, cov2d, depths, forward = project_pinhole_gaussians(
+            means,
+            quats,
+            scales,
+            view,
+            intrinsics,
+            ortho=camera_model == "ortho",
+            blur_variance=blur_variance,
+        )
+        axis_normals = face_axis_normals(
+            axis_normals, forward.to(dtype=axis_normals.dtype)
+        )
+    render_colors, render_alphas, info = rasterize_to_pixels_3dgs_median_depth(
+        means2d,
+        cov2d,
+        depths,
+        colors,
+        normals,
+        axis_normals,
+        opacities,
+        width,
+        height,
+    )
+    for name in (
+        "depth",
+        "mean_depth",
+        "depth_variance",
+        "median_ids",
+        "last_ids",
+        "contributors",
+    ):
+        info[name] = info[name][None, ..., None]
+    for name in ("normal", "axis_normal"):
+        info[name] = info[name][None]
+    return render_colors[None], render_alphas[None], info

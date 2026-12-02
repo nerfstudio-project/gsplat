@@ -432,6 +432,62 @@ def test_fused_rpc_origin_and_position_finite_differences():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_fused_rpc_renderer_integration():
+    gpu_device = torch.device("cuda:0")
+    from gsplat.rendering import (
+        _linear_scales_to_covar,
+        _sample_ray_texture,
+        project_rpc_gaussians,
+    )
+
+    generator = torch.Generator().manual_seed(72)
+    means_cpu = torch.randn(17, 3, generator=generator) * 10
+    quats_cpu = torch.randn(17, 4, generator=generator)
+    scales_cpu = torch.rand(17, 3, generator=generator) + 0.1
+    row, col = torch.meshgrid(torch.arange(35), torch.arange(37), indexing="ij")
+    rays_cpu = torch.stack(
+        (col * 0.2, row * 0.3, col * 0 + 100, col * 0.001, row * 0.002, col * 0 - 1), -1
+    ).float()
+    rpc = replace(camera(), samp_off=torch.tensor(18.0), line_off=torch.tensor(17.0))
+    origin = torch.tensor([10.0, 20.0, 100.0], dtype=torch.float64)
+    ref_leaves = [
+        value.clone().requires_grad_() for value in (means_cpu, quats_cpu, scales_cpu)
+    ]
+    leaves = [
+        value.to(gpu_device).detach().requires_grad_()
+        for value in (means_cpu, quats_cpu, scales_cpu)
+    ]
+    # Keep an independent CPU math reference without a CPU rendering path.
+    cov3d = _linear_scales_to_covar(ref_leaves[1], ref_leaves[2]).double()
+    pixels, cov2d, geodetic = reference(ref_leaves[0], cov3d, rpc, origin)
+    samples = _sample_ray_texture(rays_cpu, pixels)
+    ray_origins, directions = samples[..., :3], samples[..., 3:]
+    depths = ((ref_leaves[0].double() - ray_origins) * directions).sum(-1)
+    valid = (depths >= 0) & (geodetic[:, 2] >= 90.0) & (geodetic[:, 2] <= 110.0)
+    expected = (
+        pixels.float(),
+        cov2d.float(),
+        depths.float(),
+        valid.float(),
+        directions.detach(),
+    )
+    actual = project_rpc_gaussians(
+        *leaves,
+        rpc,
+        origin.to(gpu_device),
+        rays_cpu.to(gpu_device),
+        height_range=(90.0, 110.0),
+    )
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a.cpu(), e, atol=3e-5, rtol=2e-5)
+    weights = [torch.randn(e.shape, generator=generator) for e in expected[:3]]
+    ref_grads = torch.autograd.grad(expected[:3], ref_leaves, weights)
+    grads = torch.autograd.grad(actual[:3], leaves, [w.to(gpu_device) for w in weights])
+    for a, e in zip(grads, ref_grads):
+        torch.testing.assert_close(a.cpu(), e, atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("count,output", [(0, 2), (1, 0), (257, 1), (257, 2)])
 def test_rpc_render_parameters_partial_gradients(count, output):
     gpu_device = torch.device("cuda:0")

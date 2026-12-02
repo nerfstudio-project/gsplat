@@ -17,7 +17,16 @@ from gsplat.cuda._wrapper import (
     rasterize_to_pixels_3dgs_median_depth,
 )
 from gsplat.cuda._wrapping_images import surface_normals
-from gsplat.rendering import wrapping_surface_normals
+from gsplat.losses import (
+    depth_distortion_loss,
+    oriented_normal_loss,
+    shortest_axis_normal_loss,
+)
+from gsplat.rendering import (
+    project_pinhole_gaussians,
+    wrapping_rasterization,
+    wrapping_surface_normals,
+)
 from gsplat.rpc import ray_points, ray_surface_normals
 
 
@@ -79,6 +88,46 @@ def test_depth_moments_match_a_single_gaussian():
     assert info["mean_depth"][8, 8].item() == pytest.approx(5.0, abs=1e-4)
     assert info["depth_variance"][8, 8].item() == pytest.approx(0.0, abs=1e-4)
     assert info["normal"][8, 8, 2].item() > 0
+
+
+def test_pinhole_and_ray_normals_are_finite(monkeypatch):
+    monkeypatch.setattr(
+        "gsplat.cuda._wrapper.rasterize_to_pixels_3dgs_median_depth",
+        rasterize_to_pixels_3dgs_median_depth_reference,
+    )
+    means = torch.tensor([[0.0, 0.0, 4.0], [0.2, -0.1, 4.2], [0.1, 0.2, 3.8]])
+    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(3, 4).contiguous()
+    scales = torch.full((3, 3), 0.2)
+    view = torch.eye(4)
+    intrinsics = torch.tensor([[40.0, 0.0, 8.0], [0.0, 40.0, 8.0], [0.0, 0.0, 1.0]])
+    means2d, cov2d, depth, _forward = project_pinhole_gaussians(
+        means, quats, scales, view, intrinsics
+    )
+    assert torch.isfinite(means2d).all() and torch.isfinite(cov2d).all()
+    _, alphas, info = wrapping_rasterization(
+        means,
+        quats,
+        scales,
+        torch.full((3,), 0.8),
+        torch.full((3, 3), 0.4),
+        16,
+        16,
+        viewmats=view,
+        Ks=intrinsics,
+        normal_direction=torch.tensor([[0.0, 0.0, 1.0]]).expand(3, 3).contiguous(),
+        normal_sign=torch.full((3,), 2.0),
+    )
+    normals, valid = wrapping_surface_normals(
+        info["depth"][..., 0].detach(),
+        camtoworlds=torch.eye(4)[None],
+        Ks=intrinsics[None],
+    )
+    loss, error = oriented_normal_loss(info["normal"], normals, alphas[..., 0])
+    axis = shortest_axis_normal_loss(info["axis_normal"], normals, alphas[..., 0])
+    distort = depth_distortion_loss(info["depth_variance"][..., 0], alphas[..., 0])
+    assert torch.isfinite(torch.stack([loss, axis, distort])).all()
+    assert error.shape == alphas.shape[:-1]
+    assert valid.dtype == torch.bool
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA intersections")
