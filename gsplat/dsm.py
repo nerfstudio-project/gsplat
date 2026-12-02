@@ -507,22 +507,450 @@ def fetch_cop30_hae(
     return mosaic_path
 
 
+def load_lidar_grid(
+    path: str | Path,
+    origin: Float[Tensor, "3"],
+    east_m: float,
+    north_m: float,
+) -> dict[str, Any]:
+    """Crop a lidar GeoTIFF to the scene box and express its cells in ENU.
+
+    Heights stay in the raster's vertical datum. East and north are metres
+    relative to ``origin``.
+    """
+
+    import rasterio
+
+    lon_min, lon_max, lat_min, lat_max = scene_lonlat_bounds(origin, east_m, north_m)
+    dsm_path = Path(path)
+    with rasterio.open(dsm_path) as source:
+        if source.crs is None:
+            raise ValueError(f"Lidar raster has no CRS: {dsm_path}")
+        window = _scene_window(source, lon_min, lon_max, lat_min, lat_max)
+        data = source.read(1, window=window).astype(np.float64)
+        transform = source.window_transform(window)
+        valid = _valid_heights(data, source.nodata)
+        height, width = data.shape
+        rows, cols = np.indices((height, width))
+        xs, ys = rasterio.transform.xy(transform, rows, cols, offset="center")
+        longitude = np.asarray(xs, dtype=np.float64).reshape(height, width)
+        latitude = np.asarray(ys, dtype=np.float64).reshape(height, width)
+        if source.crs.to_epsg() != 4326:
+            from rasterio.crs import CRS
+            from rasterio.warp import transform as transform_coordinates
+
+            flat_lon, flat_lat = transform_coordinates(
+                source.crs,
+                CRS.from_epsg(4326),
+                longitude.ravel().tolist(),
+                latitude.ravel().tolist(),
+            )
+            longitude = np.asarray(flat_lon, dtype=np.float64).reshape(height, width)
+            latitude = np.asarray(flat_lat, dtype=np.float64).reshape(height, width)
+        profile = source.profile.copy()
+        profile.update(
+            height=height,
+            width=width,
+            transform=transform,
+            count=1,
+            dtype="float32",
+            nodata=np.nan,
+            compress="lzw",
+        )
+    sample_height = np.where(valid, data, float(origin[2]))
+    geodetic = torch.tensor(
+        np.stack(
+            (longitude, latitude, sample_height),
+            axis=-1,
+        ).reshape(-1, 3),
+        dtype=torch.float64,
+    )
+    enu = geodetic_to_enu(geodetic, origin.detach().double().cpu()).reshape(
+        height, width, 3
+    )
+    return {
+        "heights": data,
+        "valid": valid,
+        "east": enu[..., 0].numpy(),
+        "north": enu[..., 1].numpy(),
+        "profile": profile,
+    }
 
 
+def dsm_metrics(
+    pred: np.ndarray,
+    gt: np.ndarray,
+    pred_valid: np.ndarray,
+    gt_valid: np.ndarray,
+    *,
+    threshold: float = COMPLETENESS_M,
+    dz: float = 0.0,
+) -> dict[str, float]:
+    """RMSE, MAE, completeness, and coverage of a predicted height raster.
+
+    The error on a cell is predicted height minus lidar height, minus ``dz``.
+    Completeness is the fraction of predicted cells whose absolute error is
+    under ``threshold`` metres. Coverage is the fraction of valid lidar cells
+    that received a prediction. RMSE is the root mean square of the signed
+    error. MAE is the mean of the absolute error.
+    """
+
+    pred = np.asarray(pred, dtype=np.float64)
+    gt = np.asarray(gt, dtype=np.float64)
+    overlap = (
+        np.asarray(pred_valid, dtype=bool)
+        & np.asarray(gt_valid, dtype=bool)
+        & np.isfinite(pred)
+        & np.isfinite(gt)
+    )
+    gt_count = max(
+        int(np.count_nonzero(np.asarray(gt_valid, dtype=bool) & np.isfinite(gt))), 1
+    )
+    error = pred[overlap] - gt[overlap] - float(dz)
+    empty = {
+        "count": 0.0,
+        "coverage": 0.0,
+        "rmse": float("nan"),
+        "mae": float("nan"),
+        "median_abs": float("nan"),
+        "bias": float("nan"),
+        "completeness": float("nan"),
+        "gt_completeness": 0.0,
+        "threshold_m": float(threshold),
+        "shift_dz_m": float(dz),
+    }
+    if error.size == 0:
+        return empty
+    absolute = np.abs(error)
+    within = absolute < float(threshold)
+    return {
+        "count": float(error.size),
+        "coverage": float(error.size / gt_count),
+        "rmse": float(np.sqrt(np.mean(error * error))),
+        "mae": float(np.mean(absolute)),
+        "median_abs": float(np.median(absolute)),
+        "bias": float(np.mean(error)),
+        "completeness": float(np.mean(within)),
+        "gt_completeness": float(np.count_nonzero(within) / gt_count),
+        "threshold_m": float(threshold),
+        "shift_dz_m": float(dz),
+    }
 
 
+def score_pair(
+    pred: np.ndarray,
+    gt: np.ndarray,
+    pred_valid: np.ndarray,
+    gt_valid: np.ndarray,
+    *,
+    threshold: float = COMPLETENESS_M,
+) -> dict[str, Any]:
+    """Raw scores and the same scores after removing the median vertical error."""
+
+    raw = dsm_metrics(pred, gt, pred_valid, gt_valid, threshold=threshold)
+    overlap = (
+        np.asarray(pred_valid, dtype=bool)
+        & np.asarray(gt_valid, dtype=bool)
+        & np.isfinite(pred)
+        & np.isfinite(gt)
+    )
+    signed = (
+        np.asarray(pred, dtype=np.float64)[overlap]
+        - np.asarray(gt, dtype=np.float64)[overlap]
+    )
+    dz = float(np.median(signed)) if signed.size else 0.0
+    debiased = dsm_metrics(pred, gt, pred_valid, gt_valid, threshold=threshold, dz=dz)
+    return {"raw": raw, "debiased": debiased, "median_bias_m": dz}
 
 
+def render_comparison_png(
+    path: str | Path,
+    gt: np.ndarray,
+    pred: np.ndarray,
+    *,
+    title: str,
+) -> None:
+    """Save lidar, prediction, and signed error side by side."""
+
+    import matplotlib.pyplot as plt
+
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    truth = np.asarray(gt, dtype=np.float64)
+    predicted = np.asarray(pred, dtype=np.float64)
+    error = predicted - truth
+    finite_gt = truth[np.isfinite(truth)]
+    low = float(np.percentile(finite_gt, 2)) if finite_gt.size else 0.0
+    high = float(np.percentile(finite_gt, 98)) if finite_gt.size else 1.0
+    finite_err = error[np.isfinite(error)]
+    limit = float(np.percentile(np.abs(finite_err), 98)) if finite_err.size else 1.0
+    limit = max(limit, 1e-3)
+    figure, axes = plt.subplots(1, 3, figsize=(12.0, 4.2), constrained_layout=True)
+    axes[0].imshow(truth, cmap="terrain", vmin=low, vmax=high, origin="upper")
+    axes[0].set_title("Lidar")
+    axes[1].imshow(predicted, cmap="terrain", vmin=low, vmax=high, origin="upper")
+    axes[1].set_title("Predicted DSM")
+    axes[2].imshow(error, cmap="coolwarm", vmin=-limit, vmax=limit, origin="upper")
+    axes[2].set_title("Error (pred - lidar)")
+    for axis in axes:
+        axis.set_axis_off()
+    figure.suptitle(title)
+    figure.savefig(output, dpi=140)
+    plt.close(figure)
 
 
+def write_height_geotiff(
+    path: str | Path, heights: np.ndarray, profile: dict[str, Any]
+) -> None:
+    """Write one float32 height band with ``profile``'s georeference."""
+
+    import rasterio
+
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    data = np.asarray(heights, dtype=np.float32)
+    stored = profile.copy()
+    stored.update(count=1, dtype="float32", nodata=np.nan, compress="lzw")
+    with rasterio.open(output, "w", **stored) as dst:
+        dst.write(np.where(np.isfinite(data), data, np.nan).astype(np.float32), 1)
 
 
+def topdown_crossing(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    opacities: Float[Tensor, "N"],
+    east: Float[Tensor, "H W"],
+    north: Float[Tensor, "H W"],
+    *,
+    z_min: float,
+    z_max: float,
+    z_step: float,
+    threshold: float = 0.5,
+) -> Float[Tensor, "H W"]:
+    """Height where column transmittance first falls through ``threshold``.
+
+    Occupancy is splatted into vertical columns. The walk starts at ``z_max``
+    and moves downward. This is the surface previously called the vacancy mesh;
+    the DSM is the crossing height, not a triangle mesh.
+    """
+
+    if z_step <= 0 or z_min >= z_max:
+        raise ValueError("The vertical column range is empty")
+    height, width = east.shape
+    device = means.device
+    origin_e = east[0, 0]
+    origin_n = north[0, 0]
+    step_e = east[0, 1] - east[0, 0] if width > 1 else means.new_tensor(1.0)
+    step_n = north[1, 0] - north[0, 0] if height > 1 else means.new_tensor(1.0)
+    cov = _covariance(quats, scales)
+    xy_precision = _xy_precision(cov[:, :2, :2])
+    sigma_z = cov[:, 2, 2].clamp_min(1e-8).sqrt()
+    n_z = max(int(math.ceil((z_max - z_min) / z_step)), 2)
+    log_vacancy = means.new_zeros((n_z, height, width))
+    col0 = torch.round((means[:, 0] - origin_e) / step_e).long()
+    row0 = torch.round((means[:, 1] - origin_n) / step_n).long()
+    z_of = z_max - (torch.arange(n_z, device=device, dtype=means.dtype) + 0.5) * z_step
+    for di in range(-2, 3):
+        for dj in range(-2, 3):
+            row = row0 + di
+            col = col0 + dj
+            inside = (row >= 0) & (row < height) & (col >= 0) & (col < width)
+            if not bool(inside.any()):
+                continue
+            cell_e = origin_e + col[inside].to(means.dtype) * step_e
+            cell_n = origin_n + row[inside].to(means.dtype) * step_n
+            selected = means[inside]
+            de = cell_e - selected[:, 0]
+            dn = cell_n - selected[:, 1]
+            precision = xy_precision[inside]
+            maha = (
+                de.square() * precision[:, 0, 0]
+                + 2.0 * de * dn * precision[:, 0, 1]
+                + dn.square() * precision[:, 1, 1]
+            )
+            xy = torch.exp(-0.5 * maha)
+            dz = z_of[:, None] - selected[:, 2]
+            z_weight = torch.exp(-0.5 * (dz / sigma_z[inside]).square())
+            alpha = (opacities[inside] * xy * z_weight).clamp(0.0, 0.99)
+            flat = (row[inside] * width + col[inside]).long()
+            contribution = torch.log1p(-alpha)
+            log_vacancy.view(n_z, -1).scatter_add_(
+                1, flat[None].expand(n_z, -1), contribution
+            )
+    occupancy = (1.0 - torch.exp(log_vacancy.clamp(max=0.0))).clamp(0.0, 0.99)
+    return _crossing_height(occupancy, z_max, z_step, threshold)
 
 
+def nadir_median(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    opacities: Float[Tensor, "N"],
+    east: Float[Tensor, "H W"],
+    north: Float[Tensor, "H W"],
+) -> Float[Tensor, "H W"]:
+    """Downward ortho median depth, lifted to ENU height with ``ray_points``.
+
+    One pixel is one grid cell. The median is the Gaussian where transmittance
+    crosses 0.5. Cells with alpha below 0.5 stay NaN.
+    """
+
+    from .rendering import wrapping_rasterization
+    from .rpc import ray_points
+
+    height, width = east.shape
+    if height < 2 or width < 2:
+        raise ValueError("The nadir grid needs at least 2 by 2 cells")
+    z_cam = float(means[:, 2].max().detach()) + 50.0
+    step_e = east[0, 1] - east[0, 0]
+    step_n = north[0, 0] - north[1, 0]
+    gsd_e = float(step_e.abs().clamp_min(1e-3))
+    gsd_n = float(step_n.abs().clamp_min(1e-3))
+    view, intrinsics = _nadir_camera(east, north, z_cam, gsd_e, gsd_n)
+    colors = means.new_ones((means.shape[0], 3))
+    _render_colors, render_alphas, info = wrapping_rasterization(
+        means,
+        quats,
+        scales,
+        opacities,
+        colors,
+        width,
+        height,
+        viewmats=view[None],
+        Ks=intrinsics[None],
+        camera_model="ortho",
+    )
+    rays = torch.stack(
+        (
+            east,
+            north,
+            torch.full_like(east, z_cam),
+            torch.zeros_like(east),
+            torch.zeros_like(east),
+            -torch.ones_like(east),
+        ),
+        dim=-1,
+    )
+    points = ray_points(rays, info["depth"][0, ..., 0])
+    supported = render_alphas[0, ..., 0] >= 0.5
+    return torch.where(
+        supported, points[..., 2], torch.full_like(points[..., 2], float("nan"))
+    )
 
 
+def multi_view_mean(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    opacities: Float[Tensor, "N"],
+    colors: Float[Tensor, "N 3"],
+    views: list[dict[str, Any]],
+    origin: Float[Tensor, "3"],
+    east: Float[Tensor, "H W"],
+    north: Float[Tensor, "H W"],
+    *,
+    normal_direction: Float[Tensor, "N 3"] | None = None,
+    normal_sign: Float[Tensor, "N"] | None = None,
+    height_range: tuple[float, float] | None = None,
+) -> Float[Tensor, "H W"]:
+    """Mean of per-view mean depths, binned onto the lidar grid.
+
+    Each view lifts pixels with alpha at least 0.5 at that view's mean depth.
+    This is the rpcgs_min DSM readout. Cells no view supports stay NaN.
+    The returned heights are ellipsoidal metres.
+    """
+
+    from .rendering import wrapping_rasterization
+    from .rpc import ray_points
+
+    surfaces = []
+    for view in views:
+        image = view["image"]
+        kwargs = dict(
+            normal_direction=normal_direction,
+            normal_sign=normal_sign,
+            height_range=height_range,
+        )
+        if view.get("rpc") is not None and view.get("rays") is not None:
+            _render_colors, render_alphas, info = wrapping_rasterization(
+                means,
+                quats,
+                scales,
+                opacities,
+                colors,
+                image.shape[1],
+                image.shape[0],
+                rpc=view["rpc"],
+                origin=origin,
+                rays=view["rays"].to(means.device),
+                **kwargs,
+            )
+            rays = view["rays"].to(means.device)
+        else:
+            viewmat = view["viewmat"].to(means.device)
+            intrinsics = view["K"].to(means.device)
+            _render_colors, render_alphas, info = wrapping_rasterization(
+                means,
+                quats,
+                scales,
+                opacities,
+                colors,
+                image.shape[1],
+                image.shape[0],
+                viewmats=viewmat[None],
+                Ks=intrinsics[None],
+                camera_model="pinhole",
+                **kwargs,
+            )
+            rays = _pinhole_rays(viewmat, intrinsics, image.shape[0], image.shape[1])
+        alpha = render_alphas[0, ..., 0]
+        depth = info["mean_depth"][0, ..., 0]
+        supported = (alpha >= 0.5) & torch.isfinite(depth)
+        if rays is None or not bool(supported.any()):
+            continue
+        points = ray_points(rays, depth)[supported]
+        geodetic = enu_to_geodetic(points.double(), origin.detach().double())
+        surfaces.append(
+            _bin_hae(
+                points[:, 0],
+                points[:, 1],
+                geodetic[:, 2].to(points.dtype),
+                east,
+                north,
+            )
+        )
+    if not surfaces:
+        return torch.full(
+            east.shape, float("nan"), device=means.device, dtype=means.dtype
+        )
+    stacked = torch.stack(surfaces)
+    count = torch.isfinite(stacked).sum(dim=0)
+    total = torch.nan_to_num(stacked, nan=0.0).sum(dim=0)
+    return torch.where(
+        count > 0, total / count.clamp_min(1), torch.full_like(total, float("nan"))
+    )
 
 
+def enu_height_to_hae(
+    east: Float[Tensor, "H W"],
+    north: Float[Tensor, "H W"],
+    up: Float[Tensor, "H W"],
+    origin: Float[Tensor, "3"],
+) -> np.ndarray:
+    """Ellipsoidal height of an ENU height field. NaN up stays NaN."""
+
+    finite = torch.isfinite(up)
+    geodetic = torch.zeros(*up.shape, 3, dtype=torch.float64)
+    if bool(finite.any()):
+        enu = torch.stack((east, north, up), dim=-1)
+        converted = enu_to_geodetic(
+            enu[finite].double(), origin.detach().double().cpu()
+        )
+        geodetic.view(-1, 3)[finite.cpu().reshape(-1)] = converted.cpu()
+    hae = geodetic[..., 2].numpy()
+    hae = np.where(finite.detach().cpu().numpy(), hae, np.nan)
+    return hae
 
 
 def _apply_affine(transform: Any, xs: Any, ys: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -617,3 +1045,143 @@ def _scene_window(
     if col0 >= col1 or row0 >= row1:
         raise ValueError("Lidar raster does not meet the scene box")
     return rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
+
+
+def _xy_precision(cov_xy: Tensor) -> Tensor:
+    a = cov_xy[:, 0, 0]
+    b = cov_xy[:, 0, 1]
+    c = cov_xy[:, 1, 1]
+    det = (a * c - b * b).clamp_min(1e-8)
+    precision = cov_xy.new_empty(cov_xy.shape[0], 2, 2)
+    precision[:, 0, 0] = c / det
+    precision[:, 0, 1] = -b / det
+    precision[:, 1, 0] = -b / det
+    precision[:, 1, 1] = a / det
+    return precision
+
+
+def _covariance(quats: Tensor, scales: Tensor) -> Tensor:
+    quat = F.normalize(quats, dim=-1)
+    w, x, y, z = quat.unbind(-1)
+    rotation = torch.stack(
+        (
+            torch.stack(
+                (1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)),
+                dim=-1,
+            ),
+            torch.stack(
+                (2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)),
+                dim=-1,
+            ),
+            torch.stack(
+                (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)),
+                dim=-1,
+            ),
+        ),
+        dim=-2,
+    )
+    return torch.einsum("nij,nj,nkj->nik", rotation, scales.square(), rotation)
+
+
+def _crossing_height(
+    occupancy: Tensor, z_max: float, z_step: float, threshold: float
+) -> Tensor:
+    _n_z, height, width = occupancy.shape
+    transmittance = torch.ones(
+        height, width, device=occupancy.device, dtype=occupancy.dtype
+    )
+    surface = torch.full(
+        (height, width), float("nan"), device=occupancy.device, dtype=occupancy.dtype
+    )
+    found = torch.zeros(height, width, dtype=torch.bool, device=occupancy.device)
+    for index in range(occupancy.shape[0]):
+        alpha = occupancy[index]
+        nxt = transmittance * (1.0 - alpha)
+        crossed = (~found) & (transmittance >= threshold) & (nxt < threshold)
+        denom = (transmittance - nxt).clamp_min(1e-8)
+        frac = ((transmittance - threshold) / denom).clamp(0.0, 1.0)
+        z_hit = z_max - (float(index) + frac) * z_step
+        surface = torch.where(crossed, z_hit, surface)
+        found = found | crossed
+        transmittance = nxt
+    return surface
+
+
+def _nadir_camera(
+    east: Tensor, north: Tensor, z_cam: float, gsd_e: float, gsd_n: float
+) -> tuple[Tensor, Tensor]:
+    height, width = east.shape
+    rotation = east.new_tensor([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    center_e = east.detach().reshape(-1).median()
+    center_n = north.detach().reshape(-1).median()
+    center = torch.stack((center_e, center_n, east.new_tensor(z_cam)))
+    view = torch.eye(4, device=east.device, dtype=east.dtype)
+    view[:3, :3] = rotation
+    view[:3, 3] = -rotation @ center
+    intrinsics = torch.eye(3, device=east.device, dtype=east.dtype)
+    intrinsics[0, 0] = 1.0 / gsd_e
+    intrinsics[1, 1] = 1.0 / gsd_n
+    intrinsics[0, 2] = (width - 1) * 0.5
+    intrinsics[1, 2] = (height - 1) * 0.5
+    # The camera centre must sit on the grid centre so pixel (cx, cy) is that cell.
+    cam_e = east[0, 0] + intrinsics[0, 2] * (east[0, 1] - east[0, 0])
+    cam_n = north[0, 0] + intrinsics[1, 2] * (north[1, 0] - north[0, 0])
+    camera = torch.stack((cam_e, cam_n, east.new_tensor(z_cam)))
+    view[:3, 3] = -rotation @ camera
+    return view, intrinsics
+
+
+def _pinhole_rays(
+    viewmat: Tensor, intrinsics: Tensor, height: int, width: int
+) -> Tensor:
+    """Camera rays whose hit distance is the pinhole camera depth."""
+
+    rotation = viewmat[:3, :3]
+    center = -rotation.T @ viewmat[:3, 3]
+    cols = torch.arange(width, device=viewmat.device, dtype=viewmat.dtype)
+    rows = torch.arange(height, device=viewmat.device, dtype=viewmat.dtype)
+    grid_row, grid_col = torch.meshgrid(rows, cols, indexing="ij")
+    camera = torch.stack(
+        (
+            (grid_col - intrinsics[0, 2]) / intrinsics[0, 0],
+            (grid_row - intrinsics[1, 2]) / intrinsics[1, 1],
+            torch.ones_like(grid_col),
+        ),
+        dim=-1,
+    )
+    direction = camera @ rotation
+    origin = center.view(1, 1, 3).expand(height, width, 3)
+    return torch.cat((origin, direction), dim=-1)
+
+
+def _bin_hae(
+    east: Tensor,
+    north: Tensor,
+    hae: Tensor,
+    grid_east: Tensor,
+    grid_north: Tensor,
+) -> Tensor:
+    height, width = grid_east.shape
+    origin_e = grid_east[0, 0]
+    origin_n = grid_north[0, 0]
+    step_e = grid_east[0, 1] - grid_east[0, 0] if width > 1 else east.new_tensor(1.0)
+    step_n = (
+        grid_north[1, 0] - grid_north[0, 0] if height > 1 else north.new_tensor(1.0)
+    )
+    col = torch.round((east - origin_e) / step_e).long()
+    row = torch.round((north - origin_n) / step_n).long()
+    inside = (
+        (row >= 0) & (row < height) & (col >= 0) & (col < width) & torch.isfinite(hae)
+    )
+    total = torch.zeros(height * width, device=east.device, dtype=east.dtype)
+    count = torch.zeros(height * width, device=east.device, dtype=east.dtype)
+    if bool(inside.any()):
+        flat = row[inside] * width + col[inside]
+        total.scatter_add_(0, flat, hae[inside])
+        count.scatter_add_(0, flat, torch.ones_like(hae[inside]))
+    mean = torch.full(
+        (height, width), float("nan"), device=east.device, dtype=east.dtype
+    )
+    filled = count.view(height, width) > 0
+    mean = torch.where(filled, (total / count.clamp_min(1)).view(height, width), mean)
+    return mean

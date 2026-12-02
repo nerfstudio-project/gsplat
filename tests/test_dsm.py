@@ -3,6 +3,8 @@
 
 """Height rasters, DSM generation, export, and scoring."""
 
+import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -12,10 +14,14 @@ import torch
 from gsplat.dsm import (
     LonLatHeightGrid,
     cop30_tile_names,
+    dsm_metrics,
     dsm_seed_points,
     fetch_cop30_hae,
     height_mae,
     load_height_grid,
+    multi_view_mean,
+    nadir_median,
+    topdown_crossing,
 )
 from gsplat.rpc import enu_to_geodetic, geodetic_to_enu
 
@@ -211,3 +217,193 @@ def test_cop30_tiles_and_stubbed_geoid_shift(tmp_path: Path) -> None:
             shift=broken,
         )
     assert not (failed / "cop30_hae.tif").exists()
+
+
+def test_flat_layer_surfaces_and_hand_computed_scores(monkeypatch) -> None:
+    from gsplat.cuda._torch_impl import _rasterize_to_pixels_3dgs_median_depth
+
+    monkeypatch.setattr(
+        "gsplat.cuda._wrapper.rasterize_to_pixels_3dgs_median_depth",
+        _rasterize_to_pixels_3dgs_median_depth,
+    )
+    axis = (torch.arange(9) - 4) * 2.0
+    east = axis.view(1, -1).expand(9, 9).contiguous()
+    north = axis.flip(0).view(-1, 1).expand(9, 9).contiguous()
+    means = torch.tensor([[0.0, 0.0, 12.0]])
+    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    scales = torch.tensor([[3.0, 3.0, 0.3]])
+    opacities = torch.tensor([0.95])
+    crossing = topdown_crossing(
+        means,
+        quats,
+        scales,
+        opacities,
+        east,
+        north,
+        z_min=0.0,
+        z_max=30.0,
+        z_step=0.5,
+    )
+    nadir = nadir_median(means, quats, scales, opacities, east, north)
+    assert abs(float(crossing[4, 4]) - 12.0) < 1.0
+    assert abs(float(nadir[4, 4]) - 12.0) < 1.0
+
+    predicted = np.array([[10.0, 11.0], [12.0, np.nan]])
+    lidar = np.array([[10.0, 10.0], [10.0, 10.0]])
+    scores = dsm_metrics(
+        predicted,
+        lidar,
+        np.isfinite(predicted),
+        np.ones_like(lidar, dtype=bool),
+    )
+    assert scores["rmse"] == pytest.approx(math.sqrt(5.0 / 3.0))
+    assert scores["mae"] == pytest.approx(1.0)
+    assert scores["completeness"] == pytest.approx(1.0 / 3.0)
+    assert scores["coverage"] == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("rpc", [False, True])
+def test_multi_view_mean_reads_nhwc_depth_and_alpha(monkeypatch, rpc):
+    image = torch.zeros(3, 5, 3)
+    alpha = torch.zeros(1, 3, 5, 1)
+    alpha[:, 1, 2] = 1.0
+    alpha[:, 1, 3] = 1.0
+    depth = torch.full_like(alpha, 8.0)
+    depth[:, 1, 3] = torch.nan
+    monkeypatch.setattr(
+        "gsplat.rendering.wrapping_rasterization",
+        lambda *args, **kwargs: (image[None], alpha, {"mean_depth": depth}),
+    )
+    viewmat = torch.diag(torch.tensor([1.0, -1.0, -1.0, 1.0]))
+    viewmat[2, 3] = 10.0
+    rays = torch.tensor([0.0, 0.0, 10.0, 0.0, 0.0, -1.0]).expand(3, 5, 6)
+    view = {
+        "image": image,
+        "rpc": object() if rpc else None,
+        "rays": rays if rpc else None,
+        "viewmat": viewmat,
+        "K": torch.tensor([[1.0, 0.0, 2.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]]),
+    }
+    north, east = torch.meshgrid(
+        torch.arange(1.0, -2.0, -1.0), torch.arange(-2.0, 3.0), indexing="ij"
+    )
+    heights = multi_view_mean(
+        torch.zeros(1, 3),
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        torch.ones(1, 3),
+        torch.ones(1),
+        torch.ones(1, 3),
+        [view],
+        _origin(0.0, 0.0),
+        east,
+        north,
+    )
+    assert heights.shape == east.shape
+    assert torch.isfinite(heights).sum() == 1
+    assert heights[1, 2].item() == pytest.approx(2.0, abs=1e-5)
+
+
+def test_comparison_png_follows_the_save_figure_flag(tmp_path: Path) -> None:
+    from score_satellite_dsm import write_surface_report
+
+    lidar = np.array([[1.0, 2.0], [3.0, 4.0]])
+    predicted = lidar + 0.2
+    profile = {
+        "driver": "GTiff",
+        "height": 2,
+        "width": 2,
+        "count": 1,
+        "dtype": "float32",
+        "crs": "EPSG:4326",
+        "transform": [0.001, 0.0, 0.0, 0.0, -0.001, 1.0],
+    }
+    quiet = tmp_path / "quiet"
+    quiet_scores = write_surface_report(
+        quiet,
+        "nadir",
+        predicted,
+        lidar,
+        np.ones_like(lidar, dtype=bool),
+        profile,
+        save_figure=False,
+        threshold=1.0,
+    )
+    assert (quiet / "nadir.tif").is_file()
+    assert not (quiet / "nadir.png").exists()
+    shown = tmp_path / "shown"
+    shown_scores = write_surface_report(
+        shown,
+        "nadir",
+        predicted,
+        lidar,
+        np.ones_like(lidar, dtype=bool),
+        profile,
+        save_figure=True,
+        threshold=1.0,
+    )
+    assert (shown / "nadir.png").is_file()
+    assert shown_scores == quiet_scores
+    assert quiet_scores["raw"]["rmse"] == pytest.approx(0.2)
+    assert quiet_scores["debiased"]["rmse"] == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "surfaces",
+    [["multi_view_mean"], ["nadir"], ["topdown_crossing", "nadir"]],
+)
+def test_score_requires_cuda_before_loading_checkpoint(monkeypatch, surfaces):
+    from score_satellite_dsm import build_parser, score_checkpoint
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    args = build_parser().parse_args(
+        ["--ckpt", "missing.pt", "--lidar", "missing.tif", "--surfaces", *surfaces]
+    )
+    with pytest.raises(RuntimeError, match="require CUDA"):
+        score_checkpoint(args)
+
+
+def test_score_topdown_crossing_on_cpu(tmp_path, monkeypatch):
+    from score_satellite_dsm import build_parser, score_checkpoint
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(
+        {
+            "splats": {
+                "means": torch.tensor([[0.0, 0.0, 12.0]]),
+                "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                "scales": torch.tensor([[30.0, 30.0, 10.0]]).log(),
+                "opacities": torch.logit(torch.tensor([0.95])),
+            }
+        },
+        checkpoint,
+    )
+    (tmp_path / "scene.json").write_text(
+        json.dumps(
+            dict(
+                origin_lon=-77.01,
+                origin_lat=38.87,
+                origin_alt=0.0,
+                east_m=40.0,
+                north_m=40.0,
+                height_min=0.0,
+                height_max=30.0,
+            )
+        )
+    )
+    lidar = tmp_path / "lidar.tif"
+    _write_height_raster(lidar, -77.01, 38.87)
+    args = build_parser().parse_args(
+        [
+            "--ckpt",
+            str(checkpoint),
+            "--lidar",
+            str(lidar),
+            "--surfaces",
+            "topdown_crossing",
+        ]
+    )
+    reports = score_checkpoint(args)
+    assert set(reports) == {"topdown_crossing"}
+    assert (tmp_path / "dsm" / "topdown_crossing.tif").is_file()
+    assert json.loads((tmp_path / "dsm" / "metrics.json").read_text()) == reports

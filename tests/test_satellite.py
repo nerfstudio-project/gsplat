@@ -651,6 +651,65 @@ def test_trainer_passes_explicit_band_order_to_injected_parser(
     assert seen == ["bgr"]
 
 
+# CLI contracts
+
+
+def test_satellite_and_score_help_explain_each_flag() -> None:
+    import tyro
+
+    import satellite_trainer
+    from score_satellite_dsm import build_parser
+
+    trainer = tyro.extras.get_parser(satellite_trainer.Config)
+    for flag in (
+        "--data-dir",
+        "--origin-lon",
+        "--origin-lat",
+        "--resume",
+        "--band-order",
+        "--pan-mix",
+    ):
+        assert flag in trainer.format_help()
+    score = build_parser()
+    figure = next(action for action in score._actions if action.dest == "save_figure")
+    assert figure.default in (False, None)
+    text = score.format_help()
+    for flag in (
+        "--ckpt",
+        "--scene",
+        "--lidar",
+        "--output-dir",
+        "--surfaces",
+        "--save-figure",
+        "--threshold",
+    ):
+        assert flag in text
+
+
+def test_dsm_init_flags_are_exclusive() -> None:
+    from satellite_trainer import Config, SatelliteTrainer
+
+    cfg = Config(
+        data_dir="missing",
+        origin_lon=0.0,
+        origin_lat=0.0,
+        origin_alt=0.0,
+        east_m=10.0,
+        north_m=10.0,
+        height_min=-5.0,
+        height_max=20.0,
+        init_dsm="heights.tif",
+        init_cop30=True,
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        SatelliteTrainer(cfg)
+    cfg.init_cop30 = False
+    cfg.init_dsm = None
+    cfg.init_dsm_all = True
+    with pytest.raises(ValueError, match="init-dsm-all"):
+        SatelliteTrainer(cfg)
+
+
 # Expected-depth training integration
 
 

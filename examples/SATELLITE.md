@@ -49,3 +49,42 @@ python simple_viewer.py --ply results/satellite/point_cloud.ply
 
 The viewer automatically frames large scenes. Its free pinhole view uses stored
 colours, so it can differ from a training RPC view.
+
+## DSM evaluation
+
+Compare the reconstructed digital surface model (DSM) with an ellipsoidal lidar
+GeoTIFF using the checkpoint and its adjacent `scene.json`:
+
+```bash
+python score_satellite_dsm.py \
+  --ckpt results/satellite/checkpoint.pt \
+  --lidar /path/to/lidar.tif
+```
+
+This writes height GeoTIFFs and `metrics.json` under `results/satellite/dsm/`.
+The surfaces are `multi_view_mean` (averaged view depths), `topdown_crossing`
+(an occupancy surface), and `nadir` (downward median depth). See `--help` for
+selection and scoring options.
+
+## Filling holes
+
+`fill_holes.py` seeds gaps from neighbouring rendered depths or a ground DSM,
+then trains the new splats while keeping the original rows frozen. It writes
+`seed_checkpoint.pt` and invokes the trainer with `--resume`.
+
+Pass the scene and appearance flags of the original run. Hole-detection options
+and forwarded trainer defaults are described by `python fill_holes.py --help`.
+
+```bash
+python fill_holes.py \
+  --checkpoint results/lidar_run/checkpoint.pt \
+  --dsm /path/to/ground_dsm.tif \
+  --data-dir /path/to/images \
+  --image-list images.txt \
+  --rpc-dir /path/to/rpcs \
+  --no-bundle-adjust \
+  --origin-lon -77.0550 --origin-lat 38.8890 --origin-alt 0 \
+  --east-m 640 --north-m 640 \
+  --height-min -32.2 --height-max 20.7 \
+  --result-dir results/lidar_run_filled
+```
