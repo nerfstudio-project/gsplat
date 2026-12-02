@@ -7,8 +7,9 @@ import math
 
 import pytest
 import torch
+import torch.nn.functional as F
 
-from gsplat import stage_image_for_rendering
+from gsplat import sample_rays, stage_image_for_rendering
 
 
 # Image staging
@@ -61,3 +62,90 @@ def test_stage_image_for_rendering_preserves_image(
     assert actual.shape == source.shape
     assert actual.is_contiguous()
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+# Ray sampling
+
+
+def _sample_rays_reference(rays, pixels):
+    height, width = rays.shape[1:3]
+    scale = pixels.new_tensor([2.0 / (width - 1), 2.0 / (height - 1)])
+    grid = (pixels * scale - 1).float()[:, None]
+    values = (
+        F.grid_sample(
+            rays.permute(0, 3, 1, 2), grid, align_corners=True, padding_mode="border"
+        )[:, :, 0]
+        .transpose(1, 2)
+        .double()
+    )
+    return torch.cat((values[..., :3], F.normalize(values[..., 3:], dim=-1)), -1)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("batch,count", [(1, 0), (1, 1), (2, 37)])
+def test_sample_rays_matches_grid_sample_and_coordinate_gradients(
+    device, dtype, batch, count
+):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    generator = torch.Generator().manual_seed(45)
+    # A pitched six-channel slice, as well as noncontiguous coordinate inputs.
+    storage = torch.randn(batch, 9, 11, 13, generator=generator)
+    storage[..., 7] += 3.0
+    coords = torch.rand(batch, count, 4, generator=generator, dtype=dtype) * 12 - 2
+    if count > 1:
+        coords[:, :4, ::2] = coords.new_tensor([[0, 0], [10, 8], [-2, 4], [4, 12]])
+    ref_pixels = coords[..., ::2].detach().requires_grad_()
+    expected = _sample_rays_reference(storage[..., 2:8], ref_pixels)
+    weights = torch.randn(batch, count, 6, generator=generator, dtype=torch.float64)
+    expected_grad = torch.autograd.grad((expected * weights).sum(), ref_pixels)[0]
+
+    rays = storage.to(device)[..., 2:8]
+    pixels = coords.to(device)[..., ::2].detach().requires_grad_()
+    actual = sample_rays(rays, pixels)
+    grad = torch.autograd.grad((actual * weights.to(device)).sum(), pixels)[0]
+    actual_cpu, grad_cpu = actual.detach().cpu(), grad.cpu()
+    assert actual.shape == (batch, count, 6)
+    assert actual.dtype == torch.float64
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual_cpu, expected.detach(), rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(grad_cpu, expected_grad, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("direction_scale", [0.0, 1e-14, 1.0])
+def test_sample_rays_border_gradients_and_small_directions(device, direction_scale):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    rows, cols = torch.meshgrid(torch.arange(5), torch.arange(7), indexing="ij")
+    rays = torch.stack(
+        (cols, rows, cols + rows, cols * 0, rows * 0, cols * 0), -1
+    ).float()[None]
+    rays[..., 3] = cols * direction_scale
+    rays[..., 4] = direction_scale
+    coords = torch.tensor(
+        [[[2.3, 1.7], [-1, 2], [3, 8], [0, 0], [6, 4]]], dtype=torch.float64
+    )
+    ref_pixels = coords.clone().requires_grad_()
+    expected = _sample_rays_reference(rays, ref_pixels)
+    expected_grad = torch.autograd.grad(expected.sum(), ref_pixels)[0]
+    pixels = coords.to(device).requires_grad_()
+    actual = sample_rays(rays.to(device), pixels)
+    grad = torch.autograd.grad(actual.sum(), pixels)[0]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(grad.cpu(), expected_grad, rtol=2e-5, atol=2e-6)
+
+
+def test_sample_rays_rejects_trainable_textures():
+    rays = torch.zeros(1, 3, 4, 6, requires_grad=True)
+    with pytest.raises(ValueError, match="fixed ray textures"):
+        sample_rays(rays, torch.zeros(1, 2, 2))
+
+
+def test_sample_rays_rejects_planar_storage_disguised_as_nhwc():
+    rays = torch.zeros(1, 6, 3, 4).permute(0, 2, 3, 1)
+    with pytest.raises(ValueError, match="interleaved NHWC"):
+        sample_rays(rays, torch.zeros(1, 2, 2))

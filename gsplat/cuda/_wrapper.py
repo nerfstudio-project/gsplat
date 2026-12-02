@@ -34,6 +34,7 @@ from gsplat.cuda._lidar import (
     FOV as FOVBase,
 )
 
+
 ExternalDistortionModelMeta = Literal["bivariate-windshield"]
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
 
@@ -96,6 +97,9 @@ def _ensure_autograd_registrations() -> None:
     global _AUTOGRAD_REGISTRATIONS_DONE
     if _AUTOGRAD_REGISTRATIONS_DONE:
         return
+    from ._ray_sampling import RegisterSampleRays
+
+    _register_autograd(RegisterSampleRays)
     _register_autograd(RegisterSphericalHarmonics)
     _register_autograd(RegisterSphericalHarmonicsL0)
     _register_autograd(RegisterSphericalHarmonicsL1Plus)

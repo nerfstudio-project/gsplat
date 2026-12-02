@@ -62,6 +62,7 @@ from .cuda._wrapper import (
     RowOffsetStructuredSpinningLidarModelParametersExt,
 )
 from .exporter import export_splats
+from .cuda._ray_sampling import sample_rays
 from .optimizers import SelectiveAdam
 from .rendering import (
     RasterizeMode,
@@ -107,6 +108,7 @@ from .cuda._lidar import (
 )
 
 __all__ = [
+    "sample_rays",
     "color_correct_affine",
     "color_correct_quadratic",
     "PngCompression",
