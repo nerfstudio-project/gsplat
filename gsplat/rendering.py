@@ -26,6 +26,7 @@ from typing_extensions import Literal
 from .trace import trace_function
 from .profile import capture_inputs
 
+from .cuda._shortest_axis import shortest_axis_normals
 from .cuda._wrapper import (
     RollingShutterType,
     CameraModel,

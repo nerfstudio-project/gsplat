@@ -98,8 +98,10 @@ def _ensure_autograd_registrations() -> None:
     if _AUTOGRAD_REGISTRATIONS_DONE:
         return
     from ._ray_sampling import RegisterSampleRays
+    from ._shortest_axis import RegisterShortestAxisNormals
 
     _register_autograd(RegisterSampleRays)
+    _register_autograd(RegisterShortestAxisNormals)
     _register_autograd(RegisterSphericalHarmonics)
     _register_autograd(RegisterSphericalHarmonicsL0)
     _register_autograd(RegisterSphericalHarmonicsL1Plus)
