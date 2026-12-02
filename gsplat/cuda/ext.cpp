@@ -33,6 +33,8 @@
 
 namespace gsplat
 {
+void register_accumulate_pixel_error_to_gaussians_cuda_impl(torch::Library &m);
+void register_accumulate_pixel_error_to_gaussians_privateuseone_impl(torch::Library &m);
 void register_adam_cuda_impl(torch::Library &m);
 void register_external_distortion_wrappers_cuda_impl(torch::Library &m);
 void register_gaussian_losses_cuda_impl(torch::Library &m);
@@ -1266,6 +1268,10 @@ TORCH_LIBRARY(gsplat, m)
 
 #if GSPLAT_BUILD_3DGS
     m.def(
+        "accumulate_pixel_error_to_gaussians(Tensor means, Tensor conic, Tensor opacity, Tensor ids, "
+        "Tensor offsets, Tensor pixel_error, int width, int height) -> (Tensor, Tensor)"
+    );
+    m.def(
         "mcmc_perturb_positions(Tensor(a!) positions, Tensor quats, Tensor scales, Tensor opacities, Tensor noise, "
         "float noise_scale, float t=0.005, float k=100.0) -> ()"
     );
@@ -1315,6 +1321,7 @@ TORCH_LIBRARY_IMPL(gsplat, CUDA, m)
 #endif
 
 #if GSPLAT_BUILD_3DGS
+    gsplat::register_accumulate_pixel_error_to_gaussians_cuda_impl(m);
     gsplat::register_mcmc_perturb_cuda_impl(m);
 #endif
 
@@ -1330,6 +1337,7 @@ TORCH_LIBRARY_IMPL(gsplat, CUDA, m)
 TORCH_LIBRARY_IMPL(gsplat, PrivateUse1, m)
 {
 #if GSPLAT_BUILD_3DGS
+    gsplat::register_accumulate_pixel_error_to_gaussians_privateuseone_impl(m);
     gsplat::register_quat_scale_to_covar_privateuseone_impl(m);
 #endif
 

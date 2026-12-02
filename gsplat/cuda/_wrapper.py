@@ -3335,3 +3335,40 @@ def rasterize_to_pixels_3dgs_median_depth(
         "tile_size": 16,
     }
     return render_colors, render_alphas, info
+
+
+@torch.no_grad()
+def accumulate_pixel_error_to_gaussians(
+    means2d: Tensor,
+    conics: Tensor,
+    opacities: Tensor,
+    pixel_error: Tensor,
+    image_width: int,
+    image_height: int,
+    isect_offsets: Tensor,
+    flatten_ids: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Accumulate weighted pixel errors and blending weights onto Gaussians.
+
+    This forward-only op ignores NaN pixels. The two outputs have shape ``[N]``.
+
+    Args:
+        means2d: Projected Gaussian centers. [N, 2].
+        conics: Upper triangle of the inverse projected covariances. [N, 3].
+        opacities: Activated Gaussian opacities. [N].
+        pixel_error: Per-pixel errors. [image_height, image_width] or flattened.
+        image_width: Image width.
+        image_height: Image height.
+        isect_offsets: Int32 tile offsets including the final end offset. [n_tiles + 1].
+        flatten_ids: Int32 Gaussian indices sorted by tile and depth. [n_isects].
+    """
+    return _make_lazy_cuda_func("accumulate_pixel_error_to_gaussians")(
+        means2d.float().contiguous(),
+        conics.float().contiguous(),
+        opacities.float().contiguous(),
+        flatten_ids.contiguous(),
+        isect_offsets.contiguous(),
+        pixel_error.reshape(-1).float().contiguous(),
+        image_width,
+        image_height,
+    )

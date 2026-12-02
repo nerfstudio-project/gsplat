@@ -1425,3 +1425,64 @@ def _rasterize_to_pixels_3dgs_median_depth(
         "tile_size": 16,
     }
     return render_colors, render_alphas, info
+
+
+@torch.no_grad()
+def _accumulate_pixel_error_to_gaussians(
+    means2d: Tensor,
+    conics: Tensor,
+    opacities: Tensor,
+    pixel_error: Tensor,
+    image_width: int,
+    image_height: int,
+    isect_offsets: Tensor,
+    flatten_ids: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Torch reference for the forward-only pixel-error accumulation op."""
+    means2d = means2d.float().contiguous()
+    conics = conics.float().contiguous()
+    opacities = opacities.float().contiguous()
+    flat = pixel_error.reshape(-1).float().contiguous()
+    err = means2d.new_zeros(means2d.shape[0])
+    weight = means2d.new_zeros(means2d.shape[0])
+    ids_cpu = flatten_ids.detach().to(dtype=torch.int64).cpu().tolist()
+    offsets_cpu = isect_offsets.detach().to(dtype=torch.int64).cpu().tolist()
+    tiles_x = (image_width + 15) // 16
+    ys, xs = torch.meshgrid(
+        torch.arange(image_height, device=means2d.device),
+        torch.arange(image_width, device=means2d.device),
+        indexing="ij",
+    )
+    tile_of_pixel = ((ys // 16) * tiles_x + (xs // 16)).reshape(-1)
+    pix_x = xs.reshape(-1).to(means2d.dtype)
+    pix_y = ys.reshape(-1).to(means2d.dtype)
+    for tile, (begin, stop) in enumerate(zip(offsets_cpu, offsets_cpu[1:])):
+        sel = torch.where(tile_of_pixel == tile)[0]
+        if sel.numel() == 0 or begin == stop:
+            continue
+        error = flat[sel]
+        # CUDA skips NaNs; infinite errors still carry blending weight.
+        scored = ~torch.isnan(error)
+        transmittance = means2d.new_ones(sel.shape[0])
+        alive = scored.clone()
+        x = pix_x[sel]
+        y = pix_y[sel]
+        for gaussian in ids_cpu[begin:stop]:
+            dx = x - means2d[gaussian, 0]
+            dy = y - means2d[gaussian, 1]
+            aa, bb, cc = conics[gaussian, 0], conics[gaussian, 1], conics[gaussian, 2]
+            power = -0.5 * (aa * dx * dx + 2 * bb * dx * dy + cc * dy * dy)
+            alpha = (opacities[gaussian] * torch.exp(power)).clamp(max=MAX_ALPHA)
+            valid = alive & (power <= 0) & (alpha >= ALPHA_THRESHOLD)
+            next_t = transmittance * (1 - alpha)
+            take = valid & (next_t >= TRANSMITTANCE_THRESHOLD)
+            w = transmittance * alpha
+            err[gaussian] = (
+                err[gaussian] + torch.where(take, w * error, torch.zeros_like(w)).sum()
+            )
+            weight[gaussian] = (
+                weight[gaussian] + torch.where(take, w, torch.zeros_like(w)).sum()
+            )
+            transmittance = torch.where(take, next_t, transmittance)
+            alive = alive & ~(valid & ~take)
+    return err, weight

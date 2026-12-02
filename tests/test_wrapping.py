@@ -7,11 +7,15 @@ import pytest
 import torch
 
 from gsplat.cuda._torch_impl import (
+    _accumulate_pixel_error_to_gaussians as accumulate_pixel_error_reference,
     _isect_tiles,
     _median_depth_tile_inputs,
     _rasterize_to_pixels_3dgs_median_depth as rasterize_to_pixels_3dgs_median_depth_reference,
 )
-from gsplat.cuda._wrapper import rasterize_to_pixels_3dgs_median_depth
+from gsplat.cuda._wrapper import (
+    accumulate_pixel_error_to_gaussians,
+    rasterize_to_pixels_3dgs_median_depth,
+)
 from gsplat.cuda._wrapping_images import surface_normals
 from gsplat.rendering import wrapping_surface_normals
 from gsplat.rpc import ray_points, ray_surface_normals
@@ -377,6 +381,115 @@ def test_median_depth_torch_op_autograd_selects_only_the_median(
         ),
     ):
         torch.testing.assert_close(gradient, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize(
+    "scene,errors",
+    [
+        ("overlap", "finite"),
+        ("overlap", "nan_mask"),
+        ("overlap", "all_nan"),
+        ("overlap", "zero"),
+        ("thresholds", "finite"),
+        ("thresholds", "nan_mask"),
+        ("thresholds", "all_nan"),
+        ("thresholds", "zero"),
+        ("empty", "finite"),
+        ("culled", "finite"),
+    ],
+)
+def test_pixel_error_accumulation_matches_reference(scene, errors):
+    gpu_device = torch.device("cuda:0")
+    inputs = _median_depth_scene(scene, 3)
+    _, _, info = rasterize_to_pixels_3dgs_median_depth_reference(
+        **inputs, image_width=35, image_height=33
+    )
+    means2d, conics, opacities = info["means2d"], info["conics"], info["opacities"]
+    flatten_ids, isect_offsets = info["flatten_ids"], info["isect_offsets"]
+    # Exercise noncontiguous error images with both positive and negative values.
+    error = torch.randn(35, 33, generator=torch.Generator().manual_seed(43)).T
+    if errors == "nan_mask":
+        error[::3, 1::4] = float("nan")
+    elif errors == "all_nan":
+        error.fill_(float("nan"))
+    elif errors == "zero":
+        error.zero_()
+    outputs = []
+    for device, accumulate in (
+        ("cpu", accumulate_pixel_error_reference),
+        (gpu_device, accumulate_pixel_error_to_gaussians),
+    ):
+        differentiable = [
+            value.to(device).detach().requires_grad_()
+            for value in (means2d, conics, opacities, error)
+        ]
+        result = accumulate(
+            *differentiable,
+            image_width=35,
+            image_height=33,
+            isect_offsets=isect_offsets.to(device),
+            flatten_ids=flatten_ids.to(device),
+        )
+        assert all(not value.requires_grad for value in result)
+        outputs.append(tuple(value.cpu() for value in result))
+    for expected, actual in zip(*outputs):
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+    error_sum, weight_sum = outputs[1]
+    assert (weight_sum >= 0).all()
+    if scene in ("empty", "culled") or errors == "all_nan":
+        assert torch.count_nonzero(error_sum) == torch.count_nonzero(weight_sum) == 0
+    else:
+        assert weight_sum.sum() > 0
+        if errors == "zero":
+            assert torch.count_nonzero(error_sum) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize(
+    "pixel_error", [2.0, float("nan"), float("inf"), -float("inf")]
+)
+@pytest.mark.parametrize(
+    "opacities,weights",
+    [
+        ([0.25, 0.5], [0.25, 0.375]),
+        ([1.0, 1.0, 0.5], [0.99, 0.0, 0.0]),
+        ([0.5 / 255, 1.0 / 255, 0.5], [0.0, 1.0 / 255, (1.0 - 1.0 / 255) * 0.5]),
+    ],
+)
+def test_pixel_error_accumulation_matches_analytic_weights(
+    pixel_error, opacities, weights
+):
+    gpu_device = torch.device("cuda:0")
+    n = len(opacities)
+    expected_weights = torch.tensor(weights)
+    if torch.isnan(torch.tensor(pixel_error)):
+        expected_weights.zero_()
+        expected_error = torch.zeros(n)
+    else:
+        expected_error = torch.where(
+            expected_weights > 0, expected_weights * pixel_error, 0
+        )
+    for device, accumulate in (
+        ("cpu", accumulate_pixel_error_reference),
+        (gpu_device, accumulate_pixel_error_to_gaussians),
+    ):
+        error_sum, weight_sum = accumulate(
+            torch.zeros(n, 2, device=device),
+            torch.tensor([[1.0, 0.0, 1.0]], device=device).repeat(n, 1),
+            torch.tensor(opacities, device=device),
+            torch.tensor([[pixel_error]], device=device),
+            1,
+            1,
+            torch.tensor([0, n], dtype=torch.int32, device=device),
+            torch.arange(n, dtype=torch.int32, device=device),
+        )
+        torch.testing.assert_close(
+            error_sum.cpu(), expected_error, atol=1e-7, rtol=1e-6
+        )
+        torch.testing.assert_close(
+            weight_sum.cpu(), expected_weights, atol=1e-7, rtol=1e-6
+        )
 
 
 # Surface normals
