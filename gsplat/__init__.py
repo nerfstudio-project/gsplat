@@ -129,6 +129,7 @@ from .init_utils import (
     plane_sweep_seeds,
     seed_gaussian_attributes,
 )
+from .strategy.ops import flip_clone, prune_long_axis, spacing_split
 from .version import __version__
 from .cuda._lidar import (
     compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
@@ -168,6 +169,9 @@ __all__ = [
     "plane_sweep_seeds",
     "median_projected_color",
     "seed_gaussian_attributes",
+    "flip_clone",
+    "spacing_split",
+    "prune_long_axis",
     "rasterization_inria_wrapper",
     "spherical_harmonics",
     "spherical_harmonics_l0",

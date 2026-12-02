@@ -28,6 +28,10 @@ from gsplat.rendering import (
     wrapping_surface_normals,
 )
 from gsplat.rpc import ray_points, ray_surface_normals
+from gsplat.satellite_rendering import (
+    mask_normals_to_alpha_stencil,
+    normal_stencil_alpha_mask,
+)
 
 
 # Median-depth rendering and pixel error
@@ -604,3 +608,108 @@ def test_surface_normals_invalid_depths(image_device):
     if image_device.type != "cpu":
         (gradient,) = torch.autograd.grad(actual.sum(), value)
         assert torch.isfinite(gradient).all()
+
+
+# Normal stencil
+
+
+def test_stencil_needs_all_five_pixels():
+    alpha = torch.ones(5, 5)
+    mask = normal_stencil_alpha_mask(alpha)
+    expected = torch.zeros(5, 5, dtype=torch.bool)
+    expected[1:-1, 1:-1] = True
+    assert torch.equal(mask, expected)
+    centre = (2, 2)
+    for name, (row, col) in {
+        "centre": (2, 2),
+        "up": (1, 2),
+        "down": (3, 2),
+        "left": (2, 1),
+        "right": (2, 3),
+    }.items():
+        dropped = alpha.clone()
+        dropped[row, col] = 0.49
+        assert not bool(normal_stencil_alpha_mask(dropped)[centre]), name
+    diagonal = alpha.clone()
+    diagonal[1, 1] = 0.0
+    assert bool(normal_stencil_alpha_mask(diagonal)[centre])
+    exact = alpha.clone()
+    exact[1:4, 1:4] = 0.5
+    assert bool(normal_stencil_alpha_mask(exact)[centre])
+    assert not normal_stencil_alpha_mask(torch.ones(2, 9)).any()
+
+
+def test_masked_targets_score_exactly_the_stencil():
+    torch.manual_seed(0)
+    alpha = torch.rand(6, 7)
+    normals = torch.nn.functional.normalize(torch.randn(6, 7, 3), dim=-1)
+    normals[3, 3] = 0.0
+    masked, mask = mask_normals_to_alpha_stencil(normals, alpha)
+    expected = normal_stencil_alpha_mask(alpha) & (normals.norm(dim=-1) > 0)
+    assert torch.equal(mask, expected)
+    assert torch.equal(masked[~mask], torch.zeros_like(masked[~mask]))
+    assert torch.equal(masked[mask], normals[mask])
+    _, error = oriented_normal_loss(torch.randn(6, 7, 3), masked, alpha)
+    assert torch.equal(~torch.isnan(error), mask)
+
+
+# Render storage layout
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_wrapping_render_preserves_pitched_storage_and_gradients(monkeypatch, channels):
+    packed = torch.randn(5, 7, channels + 10, requires_grad=True)
+    scalar_maps = (
+        "depth",
+        "mean_depth",
+        "depth_variance",
+        "median_ids",
+        "last_ids",
+        "contributors",
+    )
+    info = {name: packed[..., channels + 9] for name in scalar_maps}
+    info.update(
+        normal=packed[..., channels + 1 : channels + 4],
+        axis_normal=packed[..., channels + 4 : channels + 7],
+    )
+    means2d = torch.zeros(1, 2)
+    info["means2d"] = means2d
+    monkeypatch.setattr(
+        "gsplat.cuda._wrapper.rasterize_to_pixels_3dgs_median_depth",
+        lambda *args: (
+            packed[..., :channels],
+            packed[..., channels + 8 : channels + 9],
+            info,
+        ),
+    )
+    rgb, alpha, info = wrapping_rasterization(
+        torch.tensor([[0.0, 0.0, 2.0]]),
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        torch.ones(1, 3),
+        torch.ones(1),
+        torch.ones(1, channels),
+        7,
+        5,
+        viewmats=torch.eye(4),
+        Ks=torch.eye(3),
+    )
+    assert rgb.shape == (1, 5, 7, channels)
+    assert alpha.shape == (1, 5, 7, 1)
+    for name in scalar_maps:
+        assert info[name].shape == alpha.shape
+    assert info["normal"].shape == info["axis_normal"].shape == (1, 5, 7, 3)
+    assert info["means2d"] is means2d
+    for field in (rgb, alpha, info["depth"], info["normal"]):
+        assert field.ndim == 4 and field.shape[:3] == (1, 5, 7)
+        assert field.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+        assert field.stride(2) == channels + 10
+    # The loss adapter must retain a full-image batch stride for optimized copies.
+    nchw = rgb.permute(0, 3, 1, 2)
+    assert nchw.stride(0) >= 5 * nchw.stride(2)
+    (rgb.sum() + info["depth"].sum()).backward()
+    torch.testing.assert_close(
+        packed.grad[..., :channels], torch.ones_like(packed[..., :channels])
+    )
+    torch.testing.assert_close(
+        packed.grad[..., channels + 9], torch.ones_like(packed[..., channels + 9])
+    )

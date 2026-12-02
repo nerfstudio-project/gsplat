@@ -4,6 +4,7 @@
 """RPC geometry, fused projection, and expected-depth rendering contracts."""
 
 from dataclasses import fields, replace
+import importlib.util
 import json
 
 import pytest
@@ -11,6 +12,7 @@ import torch
 
 from gsplat.cuda._rpc_projection import rpc_projection
 from gsplat.cuda._rpc_render_parameters import rpc_render_parameters
+from gsplat.losses import oriented_normal_loss
 from gsplat.rpc import (
     approximate_pinhole,
     ecef_to_geodetic,
@@ -19,13 +21,23 @@ from gsplat.rpc import (
     geodetic_to_enu,
     load_rpc,
     ray_points,
+    ray_surface_normals,
     rays_from_height_bank,
     rpc_from_mapping,
     rpc_localize,
     rpc_project,
     rpc_project_enu,
+    rpc_with_pixel_scale,
     solve_rpc_offsets,
 )
+from gsplat.satellite_rendering import (
+    accumulate_pixel_error_to_gaussians_eval3d,
+    rpc_expected_depth_rasterization,
+)
+
+ORIGIN = torch.tensor([10.0, 20.0, 100.0], dtype=torch.float64)
+
+SIZE = 12
 
 
 # Camera geometry
@@ -535,3 +547,288 @@ def test_rpc_render_parameters_validity_before_float32_cast():
     torch.testing.assert_close(
         result[3].cpu(), torch.tensor([0, 1, 1, 1, 0, 0], dtype=torch.float32)
     )
+
+
+# Expected-depth rendering
+
+
+def _layer(rpc, height_m=0.0, spacing=2.0, extent=18.0, *, device="cpu"):
+    """A flat, opaque layer of thin Gaussians at ENU height ``height_m``."""
+
+    axis = torch.arange(-extent, extent + 1e-6, spacing)
+    east, north = torch.meshgrid(axis, axis, indexing="ij")
+    count = east.numel()
+    means = torch.stack(
+        (east.reshape(-1), north.reshape(-1), torch.full((count,), height_m)), dim=-1
+    )
+    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(count, 4).clone()
+    scales = torch.tensor([[1.6, 1.6, 0.05]]).expand(count, 3).clone()
+    opacities = torch.full((count,), 0.9)
+    colors = torch.full((count, 3), 0.5)
+    rays = rays_from_height_bank(rpc, ORIGIN, SIZE, SIZE, 80.0, 120.0)
+    return tuple(
+        tensor.to(device) for tensor in (means, quats, scales, opacities, colors, rays)
+    )
+
+
+def _render(means, quats, scales, opacities, colors, rays, rpc, **kwargs):
+    return rpc_expected_depth_rasterization(
+        means,
+        quats,
+        scales,
+        opacities,
+        colors,
+        SIZE,
+        SIZE,
+        rpc=rpc,
+        origin=ORIGIN,
+        rays=rays,
+        **kwargs,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("height_term", [0.0, 0.01])
+def test_expected_depth_is_the_hit_distance_to_the_layer(make_rpc, height_term):
+    gpu_device = torch.device("cuda:0")
+    rpc = make_rpc(height_term, samp_off=SIZE / 2, line_off=SIZE / 2)
+    means, quats, scales, opacities, colors, rays = _layer(rpc, device=gpu_device)
+    render_colors, render_alphas, info = _render(
+        means, quats, scales, opacities, colors, rays, rpc, backend="reference"
+    )
+    assert render_colors.shape == (1, SIZE, SIZE, 3)
+    assert render_alphas.shape == (1, SIZE, SIZE, 1)
+    assert "image" not in info and "alpha" not in info
+    assert set(info) >= {
+        "depth",
+        "depth_variance",
+        "normal",
+        "axis_normal",
+        "means2d",
+    }
+    covered = render_alphas[..., 0] > 0.5
+    assert bool(covered.all())
+    # Ray origins sit at the top of the bank, 20 m above the layer.
+    plane = -rays[..., 2] / rays[..., 5]
+    torch.testing.assert_close(
+        info["depth"], plane[None, ..., None], atol=0.1, rtol=0.0
+    )
+    torch.testing.assert_close(info["mean_depth"], info["depth"])
+    assert info["depth_variance"].shape == render_alphas.shape
+    assert info["normal"].shape == info["axis_normal"].shape == render_colors.shape
+    torch.testing.assert_close(
+        render_colors,
+        torch.full_like(render_colors, 0.5) * render_alphas[..., 0][..., None],
+    )
+    axis = torch.nn.functional.normalize(info["axis_normal"], dim=-1)
+    assert float(axis[..., 2].min()) > 0.99
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_expected_depth_is_differentiable(
+    make_rpc,
+):
+    gpu_device = torch.device("cuda:0")
+    rpc = make_rpc(0.01, samp_off=SIZE / 2, line_off=SIZE / 2)
+    means, quats, scales, opacities, colors, rays = _layer(rpc, device=gpu_device)
+    means = (means + 0.3 * torch.randn_like(means)).requires_grad_(True)
+    log_scales = scales.log().requires_grad_(True)
+    quats = quats.requires_grad_(True)
+    logits = torch.logit(opacities).requires_grad_(True)
+    colors = colors.requires_grad_(True)
+    direction = means.new_tensor([[0.1, 0.0, 1.0]]).expand(means.shape[0], 3).clone()
+    direction.requires_grad_(True)
+    sign = means.new_full((means.shape[0],), 2.0, requires_grad=True)
+    render_colors, render_alphas, info = _render(
+        means,
+        quats,
+        log_scales.exp(),
+        torch.sigmoid(logits),
+        colors,
+        rays,
+        rpc,
+        backend="reference",
+        normal_direction=direction,
+        normal_sign=sign,
+    )
+    assert torch.isfinite(info["depth"]).all()
+    target, _ = ray_surface_normals(
+        rays[None, ..., :3] + info["depth"] * rays[None, ..., 3:], rays[None]
+    )
+    normal_loss, _ = oriented_normal_loss(info["normal"], target, render_alphas[..., 0])
+    loss = (
+        info["depth"].mean()
+        + render_colors.mean()
+        + info["depth_variance"].mean()
+        + normal_loss
+    )
+    loss.backward()
+    for tensor in (means, log_scales, quats, logits, colors, direction, sign):
+        assert tensor.grad is not None and torch.isfinite(tensor.grad).all()
+    assert float(means.grad.abs().sum()) > 0
+    assert float(log_scales.grad.abs().sum()) > 0
+    assert float(logits.grad.abs().sum()) > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_expected_depth_follows_a_vertical_shift_exactly(
+    make_rpc,
+):
+    gpu_device = torch.device("cuda:0")
+    rpc = make_rpc(0.0, samp_off=SIZE / 2, line_off=SIZE / 2)
+    means, quats, scales, opacities, colors, rays = _layer(rpc, device=gpu_device)
+    means.requires_grad_(True)
+    render_colors, render_alphas, info = _render(
+        means, quats, scales, opacities, colors, rays, rpc, backend="reference"
+    )
+    info["depth"].sum().backward()
+    # Vertical rays: lifting every Gaussian by dz shortens each hit by dz.
+    assert float(means.grad[:, 2].sum()) == pytest.approx(-(SIZE * SIZE), rel=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_expected_depth_culls_gaussians_outside_the_bank(
+    make_rpc,
+):
+    gpu_device = torch.device("cuda:0")
+    rpc = make_rpc(0.0, samp_off=SIZE / 2, line_off=SIZE / 2)
+    means, quats, scales, opacities, colors, rays = _layer(
+        rpc, height_m=40.0, device=gpu_device
+    )
+    render_colors, render_alphas, info = _render(
+        means,
+        quats,
+        scales,
+        opacities,
+        colors,
+        rays,
+        rpc,
+        backend="reference",
+        height_range=(80.0, 120.0),
+    )
+    assert float(render_alphas[..., 0].max()) == 0.0
+    assert torch.isfinite(info["depth"]).all()
+
+
+def _compiled_gsplat_available() -> bool:
+    return importlib.util.find_spec("gsplat.csrc") is not None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _compiled_gsplat_available(),
+    reason="needs CUDA and a compiled gsplat.csrc with the eval3d kernel",
+)
+def test_eval3d_kernel_matches_the_reference(
+    make_rpc,
+):
+    rpc = make_rpc(0.01, samp_off=SIZE / 2, line_off=SIZE / 2)
+    tensors = [t.cuda() for t in _layer(rpc)]
+    tensors[0] = tensors[0] + 0.2 * torch.randn_like(tensors[0])
+    cuda_colors, cuda_alphas, cuda_info = _render(*tensors, rpc, backend="cuda")
+    ref_colors, ref_alphas, ref_info = _render(*tensors, rpc, backend="reference")
+    assert cuda_info["rays"].shape == (1, SIZE, SIZE, 6)
+    torch.testing.assert_close(cuda_colors, ref_colors, atol=2e-3, rtol=1e-3)
+    torch.testing.assert_close(cuda_alphas, ref_alphas, atol=2e-3, rtol=1e-3)
+    for key in ("depth", "normal", "axis_normal"):
+        torch.testing.assert_close(cuda_info[key], ref_info[key], atol=2e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _compiled_gsplat_available(),
+    reason="needs CUDA and a compiled gsplat.csrc with the eval3d kernel",
+)
+@pytest.mark.parametrize(
+    "scene,error_kind",
+    [
+        ("overlap", "finite"),
+        ("overlap", "nan_mask"),
+        ("overlap", "all_nan"),
+        ("culled", "finite"),
+        ("empty", "finite"),
+    ],
+)
+def test_eval3d_error_accumulation_matches_reference(make_rpc, scene, error_kind):
+    rpc = make_rpc(0.01, samp_off=SIZE / 2, line_off=SIZE / 2)
+    tensors = list(
+        _layer(rpc, height_m=40.0 if scene == "culled" else 0.0, device="cuda")
+    )
+    if scene == "empty":
+        tensors[:5] = [tensor[:0] for tensor in tensors[:5]]
+    colors = tensors[4].requires_grad_(True)
+    ref_colors, ref_alphas, _ = _render(
+        *tensors, rpc, backend="reference", height_range=(80.0, 120.0)
+    )
+    # A spatially varying, non-contiguous error map catches per-pixel weights
+    # and indexing; constant errors alone would only check total coverage.
+    pixel_error = (
+        torch.linspace(-0.5, 2.0, SIZE * SIZE, device=colors.device).view(SIZE, SIZE).T
+    )
+    if error_kind == "nan_mask":
+        pixel_error[::2, ::3] = torch.nan
+    elif error_kind == "all_nan":
+        pixel_error[:] = torch.nan
+    scored = ~torch.isnan(pixel_error)
+    error = torch.where(scored, pixel_error, 0.0)
+    if scene == "overlap":
+        expected = torch.autograd.grad(
+            ref_colors,
+            colors,
+            grad_outputs=torch.stack((error, scored, torch.zeros_like(error)), -1)[
+                None
+            ],
+        )[0]
+    else:
+        expected = torch.zeros_like(colors)
+
+    # Ray textures are fixed; the sampler differentiates pixel coordinates only.
+    cuda_inputs = [
+        tensor.detach().cuda().requires_grad_(index < 5)
+        for index, tensor in enumerate(tensors)
+    ]
+    cuda_colors, _, info = _render(
+        *cuda_inputs, rpc, backend="cuda", height_range=(80.0, 120.0)
+    )
+    # The accumulator must work after the training backward and must not
+    # populate or overwrite any model/ray gradients.
+    (cuda_colors.sum() + sum(tensor.sum() for tensor in cuda_inputs)).backward()
+    saved_grads = [
+        None if tensor.grad is None else tensor.grad.clone() for tensor in cuda_inputs
+    ]
+    with torch.no_grad():
+        err, weight = accumulate_pixel_error_to_gaussians_eval3d(
+            means=info["means"],
+            quats=info["quats"],
+            scales=info["scales"],
+            opacities=info["opacities"],
+            rays=info["rays"][0],
+            pixel_error=pixel_error.cuda(),
+            isect_offsets=info["isect_offsets"],
+            flatten_ids=info["flatten_ids"],
+            tile_size=info["tile_size"],
+        )
+    torch.testing.assert_close(err.cpu(), expected[:, 0].cpu(), atol=2e-3, rtol=1e-3)
+    torch.testing.assert_close(weight.cpu(), expected[:, 1].cpu(), atol=2e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        weight.sum().cpu(),
+        ref_alphas[0, ..., 0][scored].sum().cpu(),
+        atol=2e-3,
+        rtol=1e-3,
+    )
+    assert not err.requires_grad and not weight.requires_grad
+    for tensor, grad in zip(cuda_inputs, saved_grads):
+        torch.testing.assert_close(tensor.grad, grad, atol=0, rtol=0)
+
+
+# Pixel scaling
+
+
+def test_pixel_scale_keeps_each_crop_pixel_on_its_ground_point(
+    make_rpc,
+):
+    rpc = make_rpc(0.5)
+    fine = rpc_with_pixel_scale(rpc, 2)
+    ground = torch.tensor(
+        [[10.0, 20.0, 100.0], [10.002, 19.997, 110.0]], dtype=torch.float64
+    )
+    coarse = rpc_project(rpc, ground)
+    torch.testing.assert_close(rpc_project(fine, ground), (coarse + 0.5) * 2.0 - 0.5)

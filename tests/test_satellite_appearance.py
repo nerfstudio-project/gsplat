@@ -4,12 +4,20 @@
 """Shared appearance heads and illumination, independent of providers."""
 
 import copy
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
 import pytest
 from torch import nn
 import torch
+
+from gsplat.losses import (
+    apply_in_shadow_color,
+    sun_direction_enu,
+    sun_direction_from_timestamp,
+    sun_shadow_factor,
+)
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
@@ -165,4 +173,26 @@ def test_color_logits_clamp_and_replace_missing_samples():
     logits = init_color_logits(torch.tensor([[0.0, 1.0, float("nan")]]))
     torch.testing.assert_close(
         torch.sigmoid(logits), torch.tensor([[0.01, 0.99, 0.5]]), rtol=0, atol=1e-6
+    )
+
+
+# Illumination and appearance
+
+
+def test_sun_terms():
+    shadow = sun_shadow_factor(torch.tensor(10.0), torch.tensor(12.0), 0.4)
+    assert shadow.item() == pytest.approx(torch.exp(torch.tensor(-0.8)).item())
+    color = apply_in_shadow_color(
+        torch.ones(2, 3), shadow.expand(2), torch.full((3,), 0.05)
+    )
+    assert color.shape == (2, 3)
+    direction = sun_direction_enu(0.0, 90.0)
+    torch.testing.assert_close(
+        direction, torch.tensor([0.0, 0.0, 1.0]), atol=1e-5, rtol=1e-5
+    )
+    noon = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc).timestamp()
+    midnight = datetime(2026, 6, 21, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert (
+        sun_direction_from_timestamp(0.0, 0.0, noon)[2]
+        > sun_direction_from_timestamp(0.0, 0.0, midnight)[2]
     )
