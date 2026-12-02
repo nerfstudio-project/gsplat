@@ -40,17 +40,6 @@ namespace gsplat
 {
 namespace cg = cooperative_groups;
 
-#define CUB_WRAPPER_ASYNC(stream, func, ...)                                         \
-    do                                                                               \
-    {                                                                                \
-        size_t temp_storage_bytes = 0;                                               \
-        void *temp_storage        = nullptr;                                         \
-        C10_CUDA_CHECK(func(temp_storage, temp_storage_bytes, __VA_ARGS__, stream)); \
-        C10_CUDA_CHECK(cudaMallocAsync(&temp_storage, temp_storage_bytes, stream));  \
-        C10_CUDA_CHECK(func(temp_storage, temp_storage_bytes, __VA_ARGS__, stream)); \
-        C10_CUDA_CHECK(cudaFreeAsync(temp_storage, stream));                         \
-    } while(false)
-
 struct TileColumnRange
 {
     int32_t start;
