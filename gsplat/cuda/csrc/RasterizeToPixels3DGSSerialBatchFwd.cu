@@ -26,6 +26,7 @@
 
 #    include "Common.h"
 #    include "Dispatch.h"
+#    include "ImagePartition.h"
 #    include "Rasterization.h"
 #    include "RasterizeToPixels3DGSDevice.cuh"
 #    include "Utils.cuh"
@@ -445,7 +446,6 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernels(
     const uint32_t grid_h  = isect_offsets.size(-2);
     const uint32_t grid_w  = isect_offsets.size(-1);
     const int64_t n_isects = flatten_ids.size(0);
-    const uint32_t n_tiles = I * grid_h * grid_w;
 
     const int32_t channels = colors.size(-1);
     TORCH_CHECK_VALUE(
@@ -486,8 +486,9 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernels(
                 }
                 auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
-                int64_t block_offset, block_count;
-                std::tie(block_offset, block_count) = partition::range(n_tiles, device_id);
+                const auto [row_offset, row_count] = imageTileRowChunk(static_cast<size_t>(I) * grid_h, device_id);
+                const size_t block_offset          = row_offset * grid_w;
+                const size_t block_count           = row_count * grid_w;
                 if(block_count > 0)
                 {
                     const dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};

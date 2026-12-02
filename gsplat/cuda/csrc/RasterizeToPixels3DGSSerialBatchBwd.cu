@@ -31,6 +31,7 @@
 #    include "RasterizeToPixels3DGSDevice.cuh"
 #    include "Utils.cuh"
 #    include "Dispatch.h"
+#    include "ImagePartition.h"
 
 namespace gsplat
 {
@@ -469,7 +470,6 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
     uint32_t tile_height = tile_offsets.size(-2);
     uint32_t tile_width  = tile_offsets.size(-1);
     int64_t n_isects     = flatten_ids.size(0);
-    uint32_t n_tiles     = I * tile_height * tile_width;
 
     dim3 threads = {tile_size, tile_size, 1};
 
@@ -512,8 +512,9 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
             }
             auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
-            int64_t block_offset, block_count;
-            std::tie(block_offset, block_count) = partition::range(n_tiles, device_id);
+            const auto [row_offset, row_count] = imageTileRowChunk(static_cast<size_t>(I) * tile_height, device_id);
+            const size_t block_offset          = row_offset * tile_width;
+            const size_t block_count           = row_count * tile_width;
             if(block_count > 0)
             {
                 dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};

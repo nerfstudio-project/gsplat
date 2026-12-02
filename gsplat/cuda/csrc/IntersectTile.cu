@@ -34,6 +34,7 @@
 #include "MathUtils.h"
 #include "Common.h"
 #include "Intersect.h"
+#include "ImagePartition.h"
 #include "Utils.cuh"
 
 namespace gsplat
@@ -922,7 +923,7 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
     const int device_count = static_cast<int>(c10::cuda::device_count());
     TORCH_CHECK(device_count > 0, "PrivateUse1 intersect_tile requires at least one CUDA device");
     constexpr unsigned int threads = INTERSECT_TILE_BLOCK_SIZE;
-    const int64_t total_tile_keys  = static_cast<int64_t>(I) * n_tiles;
+    const size_t total_tile_rows   = static_cast<size_t>(I) * tile_height;
     const unsigned int blocks      = static_cast<unsigned int>(gsplat::ceil_div<int64_t>(n_elements, threads));
 
     // Keep only one int64 count per Gaussian block on each device. Count, scan,
@@ -943,10 +944,9 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
         // Raw counts and cumulative counts share this allocation; scan in place below.
         int64_t *device_tiles_per_block = device_cum_tiles_per_block[device_id];
 
-        size_t key_offset, key_count;
-        std::tie(key_offset, key_count) = partition::range(total_tile_keys, device_id);
-        const int64_t key_start         = static_cast<int64_t>(key_offset);
-        const int64_t key_end           = static_cast<int64_t>(key_offset + key_count);
+        const auto [row_offset, row_count] = imageTileRowChunk(total_tile_rows, device_id);
+        const int64_t key_start            = static_cast<int64_t>(row_offset * tile_width);
+        const int64_t key_end              = static_cast<int64_t>((row_offset + row_count) * tile_width);
 
         AT_DISPATCH_FLOATING_TYPES(
             means2d.scalar_type(),
@@ -1027,12 +1027,11 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
         C10_CUDA_CHECK(cudaSetDevice(device_id));
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
-        size_t key_offset, key_count;
-        std::tie(key_offset, key_count) = partition::range(total_tile_keys, device_id);
-        const int64_t key_start         = static_cast<int64_t>(key_offset);
-        const int64_t key_end           = static_cast<int64_t>(key_offset + key_count);
-        const int64_t isect_offset      = device_intersection_offsets[device_id];
-        const int64_t isect_count       = device_intersection_counts[device_id];
+        const auto [row_offset, row_count] = imageTileRowChunk(total_tile_rows, device_id);
+        const int64_t key_start            = static_cast<int64_t>(row_offset * tile_width);
+        const int64_t key_end              = static_cast<int64_t>((row_offset + row_count) * tile_width);
+        const int64_t isect_offset         = device_intersection_offsets[device_id];
+        const int64_t isect_count          = device_intersection_counts[device_id];
         if(isect_count == 0)
         {
             C10_CUDA_CHECK(cudaFreeAsync(device_cum_tiles_per_block[device_id], stream));
