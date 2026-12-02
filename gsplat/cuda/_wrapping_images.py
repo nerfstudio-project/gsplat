@@ -8,6 +8,52 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 
+class RegisterRasterizeToPixels3DGSMedianDepth:
+    """Keep image gradients separate until rasterizer backward loads each pixel."""
+
+    base = "rasterize_to_pixels_3dgs_median_depth"
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        means, conic, features, opacity, ids, offsets, width, height = inputs
+        *_images, out, remaining, last, median_id, contributors = output
+        ctx.save_for_backward(
+            means, conic, features, opacity, ids, offsets, remaining, last, median_id, out
+        )
+        ctx.width, ctx.height = width, height
+        ctx.set_materialize_grads(False)
+        ctx.mark_non_differentiable(out, remaining, last, median_id, contributors)
+
+    @staticmethod
+    @once_differentiable
+    def backward(
+        ctx,
+        grad_rgb,
+        grad_alpha,
+        grad_median_depth,
+        grad_mean_depth,
+        grad_variance,
+        grad_normal,
+        grad_axis_normal,
+        _grad_out,
+        _grad_remaining,
+        _grad_last,
+        _grad_median_id,
+        _grad_contributors,
+    ):
+        gradients = torch.ops.gsplat.rasterize_to_pixels_3dgs_median_depth_bwd(
+            *ctx.saved_tensors,
+            ctx.width,
+            ctx.height,
+            grad_rgb,
+            grad_alpha,
+            grad_median_depth,
+            grad_mean_depth,
+            grad_variance,
+            grad_normal,
+            grad_axis_normal,
+        )
+        return (*gradients, None, None, None, None)
 
 
 class RegisterSurfaceNormals:

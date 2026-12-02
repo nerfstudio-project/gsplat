@@ -32,6 +32,7 @@
 #include "PrimingChainEncoding.cuh"
 #include "Rasterization.h"
 #include "RasterizeCSR.cuh"
+#include "RasterizeToPixels3DGSMedianDepth.h"
 #include "RasterizeToPixelsFromWorld3DGS.h"
 #include "TorchUtils.h"
 #include "Cameras.h"
@@ -3593,6 +3594,9 @@ RasterizeToPixelsFromWorld3DGSResult rasterize_to_pixels_from_world_3dgs(
 void register_rasterization_cuda_impl(torch::Library &m)
 {
 #if GSPLAT_BUILD_3DGS
+    m.impl("rasterize_to_pixels_3dgs_median_depth", to_torch_op<&rasterize_to_pixels_3dgs_median_depth_fwd>);
+    m.impl("rasterize_to_pixels_3dgs_median_depth_bwd", to_torch_op<&rasterize_to_pixels_3dgs_median_depth_bwd>);
+
     m.impl("rasterize_to_pixels_3dgs", to_torch_op<&rasterize_to_pixels_3dgs_fwd>);
     m.impl("rasterize_to_pixels_3dgs_bwd", to_torch_op<&rasterize_to_pixels_3dgs_bwd>);
     m.impl("rasterize_to_pixels_sparse", to_torch_op<&rasterize_to_pixels_sparse_fwd>);
@@ -3618,6 +3622,14 @@ void register_rasterization_cuda_impl(torch::Library &m)
 void register_rasterization_privateuseone_impl(torch::Library &m)
 {
 #if GSPLAT_BUILD_3DGS
+    m.impl(
+        "rasterize_to_pixels_3dgs_median_depth", to_torch_op<&rasterize_to_pixels_3dgs_median_depth_fwd_privateuseone>
+    );
+    m.impl(
+        "rasterize_to_pixels_3dgs_median_depth_bwd",
+        to_torch_op<&rasterize_to_pixels_3dgs_median_depth_bwd_privateuseone>
+    );
+
     m.impl("rasterize_to_pixels_3dgs", to_torch_op<&rasterize_to_pixels_3dgs_fwd_privateuseone>);
     m.impl("rasterize_to_pixels_3dgs_bwd", to_torch_op<&rasterize_to_pixels_3dgs_bwd_privateuseone>);
 #endif

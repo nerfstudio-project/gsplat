@@ -6,8 +6,377 @@
 import pytest
 import torch
 
+from gsplat.cuda._torch_impl import (
+    _isect_tiles,
+    _median_depth_tile_inputs,
+    _rasterize_to_pixels_3dgs_median_depth as rasterize_to_pixels_3dgs_median_depth_reference,
+)
+from gsplat.cuda._wrapper import rasterize_to_pixels_3dgs_median_depth
 from gsplat.cuda._wrapping_images import surface_normals
+from gsplat.rendering import wrapping_surface_normals
 from gsplat.rpc import ray_points, ray_surface_normals
+
+
+# Median-depth rendering and pixel error
+
+
+def _splat(n, means, depths, opacity, colors=1.0):
+    cov = torch.eye(2).expand(n, 2, 2).contiguous() * 4
+    up = torch.tensor([[0.0, 0.0, 1.0]]).expand(n, 3).contiguous()
+    return rasterize_to_pixels_3dgs_median_depth_reference(
+        means,
+        cov,
+        depths,
+        torch.full((n, 1), colors),
+        up,
+        up,
+        opacity,
+        32,
+        32,
+    )
+
+
+def test_alpha_is_capped_and_faint_gaussians_drop_out():
+    means = torch.tensor([[8.0, 8.0]])
+    _, alpha, info = _splat(1, means, torch.tensor([2.0]), torch.tensor([1.0]))
+    assert alpha[8, 8, 0].item() == pytest.approx(0.99, abs=1e-5)
+    assert info["contributors"][8, 8].item() == 1
+    _, alpha, info = _splat(1, means, torch.tensor([2.0]), torch.tensor([0.001]))
+    assert alpha[8, 8, 0].item() == 0.0
+    assert info["contributors"][8, 8].item() == 0
+
+
+def test_transmittance_stops_before_one_ten_thousandth():
+    means = torch.tensor([[8.0, 8.0]]).expand(5, 2).contiguous()
+    depths = torch.arange(5, dtype=torch.float32)
+    _, alpha, info = _splat(5, means, depths, torch.ones(5))
+    # Opacity 1 is capped at 0.99, so the next fragment already falls below 1e-4.
+    assert info["contributors"][8, 8].item() == 1
+    assert alpha[8, 8, 0].item() == pytest.approx(0.99, abs=1e-5)
+    _, _, info = _splat(3, means[:3], depths[:3], torch.full((3,), 0.5))
+    assert info["contributors"][8, 8].item() == 3
+
+
+def test_median_depth_gradient_reaches_only_the_selected_gaussian():
+    means = torch.tensor([[8.0, 8.0], [8.0, 8.0]])
+    depths = torch.tensor([1.0, 4.0], requires_grad=True)
+    _, _, info = _splat(2, means, depths, torch.tensor([0.8, 0.8]))
+    assert info["depth"][8, 8].item() == pytest.approx(1.0)
+    assert info["median_ids"][8, 8].item() == 0
+    info["depth"][8, 8].backward()
+    assert depths.grad[0].item() == pytest.approx(1.0)
+    assert depths.grad[1].item() == pytest.approx(0.0)
+
+
+def test_depth_moments_match_a_single_gaussian():
+    _, _, info = _splat(
+        1, torch.tensor([[8.0, 8.0]]), torch.tensor([5.0]), torch.tensor([0.5])
+    )
+    assert info["mean_depth"][8, 8].item() == pytest.approx(5.0, abs=1e-4)
+    assert info["depth_variance"][8, 8].item() == pytest.approx(0.0, abs=1e-4)
+    assert info["normal"][8, 8, 2].item() > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA intersections")
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("scene", ["boundaries", "empty", "culled"])
+def test_median_depth_intersections_preserve_tile_layout(channels, scene):
+    # Ellipse bounds use actual centers. Equal-depth splats must stay stable,
+    # and the final row/column are partial tiles.
+    means = torch.tensor(
+        [
+            [13.75, 8.25],
+            [14.0, 8.25],
+            [14.0, 8.25],
+            [29.75, 24.25],
+            [34.5, 32.25],
+            [8.0, 8.0],
+            [-20.0, 8.0],
+            [33.0, 33.0],
+        ]
+    )
+    depths = torch.tensor([3.0, 1.0, 1.0, 2.0, 0.5, -5.0, 4.0, 1.5])
+    opacity = torch.tensor([0.8, 0.4, 0.6, 0.9, 0.7, 0.0, 0.8, 1.0 / 255.0])
+    if scene == "empty":
+        means, depths, opacity = means[:0], depths[:0], opacity[:0]
+    elif scene == "culled":
+        opacity.zero_()
+    n = means.shape[0]
+    kwargs = dict(
+        means2d=means,
+        covars2d=torch.eye(2).repeat(n, 1, 1) * 0.25,
+        depths=depths,
+        colors=torch.arange(n * channels).reshape(n, channels).float() / 24,
+        normals=torch.tensor([[0.0, 0.0, 1.0]]).repeat(n, 1),
+        axis_normals=torch.tensor([[0.0, 1.0, 0.0]]).repeat(n, 1),
+        opacities=opacity,
+        image_width=35,
+        image_height=33,
+    )
+    (
+        reference_colors,
+        reference_alphas,
+        reference_info,
+    ) = rasterize_to_pixels_3dgs_median_depth_reference(**kwargs)
+    (
+        compiled_colors,
+        compiled_alphas,
+        compiled_info,
+    ) = rasterize_to_pixels_3dgs_median_depth(
+        **{
+            key: value.cuda() if torch.is_tensor(value) else value
+            for key, value in kwargs.items()
+        }
+    )
+    # Equal-depth Gaussians retain input order, and the last offset is the
+    # intersection count even when the final tile is populated or empty.
+    expected_ids = torch.tensor(
+        [1, 2, 0, 3, 4, 4, 7] if scene == "boundaries" else [],
+        dtype=torch.int32,
+    )
+    expected_offsets = torch.tensor(
+        [0, 3, 3, 3, 3, 4, 5, 5, 5, 7] if scene == "boundaries" else [0] * 10,
+        dtype=torch.int32,
+    )
+    torch.testing.assert_close(compiled_info["flatten_ids"].cpu(), expected_ids)
+    torch.testing.assert_close(compiled_info["isect_offsets"].cpu(), expected_offsets)
+    for info in (reference_info, compiled_info):
+        torch.testing.assert_close(info["radii"].cpu(), torch.full((n,), 3.0))
+    torch.testing.assert_close(
+        compiled_colors.cpu(), reference_colors, atol=1e-4, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        compiled_alphas.cpu(), reference_alphas, atol=1e-4, rtol=1e-4
+    )
+    assert compiled_colors.shape == (33, 35, channels)
+    assert compiled_alphas.shape == (33, 35, 1)
+    assert set(compiled_info) == set(reference_info)
+    assert not {"image", "alpha", "_raster", "_tiles", "_size"} & set(compiled_info)
+    for key in (
+        "depth",
+        "mean_depth",
+        "depth_variance",
+        "normal",
+        "axis_normal",
+        "median_ids",
+        "contributors",
+    ):
+        torch.testing.assert_close(
+            compiled_info[key].cpu(),
+            reference_info[key],
+            atol=1e-4,
+            rtol=1e-4,
+            equal_nan=True,
+        )
+
+
+def _median_depth_scene(scene, channels):
+    means = torch.tensor(
+        [[7.25, 8.5], [9.0, 8.25], [15.75, 15.25], [31.5, 16.75], [20.1, 29.2]]
+    )
+    covars = torch.tensor(
+        [
+            [[4.0, 0.35], [0.35, 2.0]],
+            [[3.0, -0.4], [-0.4, 5.0]],
+            [[6.0, 1.0], [1.0, 3.0]],
+            [[2.0, 0.2], [0.2, 4.0]],
+            [[4.0, -0.5], [-0.5, 2.0]],
+        ]
+    )
+    depths = torch.tensor([2.0, 1.0, 3.0, 1.5, 4.0])
+    opacities = torch.tensor([0.7, 0.55, 0.8, 0.35, 0.65])
+    if scene == "thresholds":
+        means[:] = torch.tensor([8.0, 8.0])
+        covars[:] = torch.eye(2) * 3
+        depths = torch.arange(1, 6).float()
+        opacities = torch.tensor([1.0, 1.0, 0.5 / 255, 1.0 / 255, 0.5])
+    elif scene == "culled":
+        opacities.fill_(0.5 / 255)
+    elif scene == "empty":
+        means, covars, depths, opacities = (
+            means[:0],
+            covars[:0],
+            depths[:0],
+            opacities[:0],
+        )
+    elif scene == "elongated":
+        # Both sweep orientations, off-image centers, fractional centers near
+        # tile edges, and a subpixel footprint at the image boundary.
+        means[:] = torch.tensor(
+            [[15.9, 16.1], [-3.25, 12.5], [34.5, 31.9], [16.0, -4.0], [0.0, 0.0]]
+        )
+        covars[:] = torch.tensor(
+            [
+                [[100.0, 95.0], [95.0, 100.0]],
+                [[80.0, -70.0], [-70.0, 65.0]],
+                [[25.0, 0.0], [0.0, 0.5]],
+                [[0.5, 0.0], [0.0, 25.0]],
+                [[0.01, 0.0], [0.0, 0.01]],
+            ]
+        )
+        opacities = torch.tensor([0.15, 0.2, 0.8, 0.8, 1.0])
+    n = means.shape[0]
+    return dict(
+        means2d=means,
+        covars2d=covars,
+        depths=depths,
+        colors=torch.linspace(0.1, 0.9, n * channels).reshape(n, channels),
+        normals=torch.linspace(-0.8, 0.7, n * 3).reshape(n, 3),
+        axis_normals=torch.linspace(0.9, -0.6, n * 3).reshape(n, 3),
+        opacities=opacities,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize(
+    "scene,selected",
+    [
+        (scene, None)
+        for scene in ("overlap", "thresholds", "empty", "culled", "elongated")
+    ]
+    + [("overlap", output) for output in range(7)]
+    + [("overlap", "normal_chain")],
+)
+def test_median_depth_forward_and_backward_match_reference(channels, scene, selected):
+    gpu_device = torch.device("cuda:0")
+    inputs = _median_depth_scene(scene, channels)
+    renders = []
+    gradients = []
+    for device, rasterize in (
+        ("cpu", rasterize_to_pixels_3dgs_median_depth_reference),
+        (gpu_device, rasterize_to_pixels_3dgs_median_depth),
+    ):
+        differentiable = {
+            name: value.to(device).detach().requires_grad_()
+            for name, value in inputs.items()
+        }
+        render_colors, render_alphas, info = rasterize(
+            **differentiable, image_width=35, image_height=33
+        )
+        if scene == "elongated" and device != "cpu":
+            box_means, box_radii, _ = _median_depth_tile_inputs(
+                inputs["means2d"], inputs["covars2d"], inputs["opacities"]
+            )
+            _, box_ids = _isect_tiles(
+                box_means[None], box_radii[None], inputs["depths"][None], 16, 3, 3
+            )
+            assert info["flatten_ids"].numel() < box_ids.numel()
+        generator = torch.Generator().manual_seed(27)
+        outputs = {
+            "colors": render_colors,
+            "alphas": render_alphas,
+            **{
+                name: info[name]
+                for name in (
+                    "depth",
+                    "mean_depth",
+                    "depth_variance",
+                    "normal",
+                    "axis_normal",
+                )
+            },
+        }
+        renders.append(
+            {
+                name: output.detach().cpu()
+                for name, output in {
+                    **outputs,
+                    "contributors": info["contributors"],
+                }.items()
+            }
+        )
+        values = list(outputs.values())
+        if selected is None:
+            # Pass NCHW-backed vector maps and strided scalar maps directly.
+            upstream = [
+                (
+                    torch.randn(value.shape[-1], *value.shape[:-1], generator=generator)
+                    .to(device)
+                    .movedim(0, -1)
+                    if value.ndim == 3
+                    else torch.randn(*value.shape, 2, generator=generator).to(device)[
+                        ..., 0
+                    ]
+                )
+                for value in values
+            ]
+        elif selected == "normal_chain":
+            row, col = torch.meshgrid(
+                torch.arange(33, device=device),
+                torch.arange(35, device=device),
+                indexing="ij",
+            )
+            rays = torch.stack(
+                (col, row, row * 0, row * 0, row * 0, row * 0 + 1), -1
+            ).float()
+            target, valid = wrapping_surface_normals(info["depth"], rays=rays)
+            assert valid.any()
+            loss = render_colors.square().mean() + info["depth_variance"].mean()
+            loss = (
+                loss
+                + (info["normal"] * target).mean()
+                + (info["axis_normal"] * target).mean()
+            )
+            values = [loss]
+            upstream = [torch.ones_like(loss)]
+        else:
+            values = [values[selected]]
+            # Unused outputs supply None; the selected output has zero strides.
+            upstream = [torch.ones((), device=device).expand_as(values[0])]
+        grads = torch.autograd.grad(values, tuple(differentiable.values()), upstream)
+        gradients.append([grad.cpu() for grad in grads])
+    for name, expected in renders[0].items():
+        torch.testing.assert_close(
+            renders[1][name], expected, atol=1e-4, rtol=1e-4, equal_nan=True, msg=name
+        )
+    for name, expected, actual in zip(inputs, *gradients):
+        assert torch.isfinite(expected).all() and torch.isfinite(actual).all(), name
+        torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4, msg=name)
+        if scene in ("empty", "culled"):
+            assert torch.count_nonzero(actual) == 0, name
+        elif scene == "overlap" and selected is None:
+            assert torch.count_nonzero(expected) > 0, name
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA autograd")
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("front_opacity,selected", [(0.8, 0), (0.4, 1)])
+def test_median_depth_torch_op_autograd_selects_only_the_median(
+    channels, front_opacity, selected
+):
+    means2d = torch.zeros(2, 2, device="cuda", requires_grad=True)
+    conics = (
+        torch.tensor([[1.0, 0.0, 1.0]], device="cuda").repeat(2, 1).requires_grad_()
+    )
+    features = torch.zeros(2, channels + 8, device="cuda")
+    features[:, channels] = torch.tensor([1.0, 4.0], device="cuda")
+    features.requires_grad_()
+    opacities = torch.tensor([front_opacity, 0.8], device="cuda", requires_grad=True)
+    inputs = (means2d, conics, features, opacities)
+    outputs = torch.ops.gsplat.rasterize_to_pixels_3dgs_median_depth(
+        *inputs,
+        torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        torch.tensor([0, 2], device="cuda", dtype=torch.int32),
+        1,
+        1,
+    )
+    assert outputs[-2].item() == selected
+    for auxiliary in outputs[7:]:
+        assert not auxiliary.requires_grad
+    gradients = torch.autograd.grad(outputs[2][0, 0], inputs)
+    expected_features = torch.zeros_like(features)
+    expected_features[selected, channels] = 1
+    for gradient, expected in zip(
+        gradients,
+        (
+            torch.zeros_like(means2d),
+            torch.zeros_like(conics),
+            expected_features,
+            torch.zeros_like(opacities),
+        ),
+    ):
+        torch.testing.assert_close(gradient, expected, atol=0, rtol=0)
 
 
 # Surface normals

@@ -1088,6 +1088,19 @@ TORCH_LIBRARY(gsplat, m)
         "v_render_alphas, bool compute_v_backgrounds) -> (Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor?)"
     );
     m.def(
+        "rasterize_to_pixels_3dgs_median_depth(Tensor means, Tensor conic, Tensor features, Tensor opacity, "
+        "Tensor ids, Tensor offsets, int width, int height) -> "
+        "(Tensor rgb, Tensor alpha, Tensor depth, Tensor mean_depth, Tensor variance, Tensor normal, "
+        "Tensor axis_normal, Tensor out, Tensor remaining, Tensor last, Tensor median_id, Tensor contributors)"
+    );
+    m.def(
+        "rasterize_to_pixels_3dgs_median_depth_bwd(Tensor means, Tensor conic, Tensor features, Tensor opacity, "
+        "Tensor ids, Tensor offsets, Tensor remaining, Tensor last, Tensor median_id, Tensor out, "
+        "int width, int height, Tensor? grad_rgb, Tensor? grad_alpha, Tensor? grad_median_depth, "
+        "Tensor? grad_mean_depth, Tensor? grad_variance, Tensor? grad_normal, Tensor? grad_axis_normal) "
+        "-> (Tensor, Tensor, Tensor, Tensor)"
+    );
+    m.def(
         "rasterize_to_pixels_sparse(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "
         "backgrounds, Tensor? masks, Tensor image_ids, int image_width, int image_height, int tile_size, int "
         "tile_width, int tile_height, Tensor active_tiles, Tensor tile_offsets, Tensor flatten_ids, Tensor "

@@ -34,6 +34,7 @@ from gsplat.cuda._lidar import (
     FOV as FOVBase,
 )
 
+from ._median_depth import _inverse_cov2d, _median_depth_tile_inputs
 
 ExternalDistortionModelMeta = Literal["bivariate-windshield"]
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
@@ -99,6 +100,7 @@ def _ensure_autograd_registrations() -> None:
         return
     from ._ray_sampling import RegisterSampleRays
     from ._wrapping_images import (
+        RegisterRasterizeToPixels3DGSMedianDepth,
         RegisterSurfaceNormals,
     )
     from ._shortest_axis import RegisterShortestAxisNormals
@@ -116,6 +118,7 @@ def _ensure_autograd_registrations() -> None:
     _register_autograd(RegisterProjection2DGSFused)
     _register_autograd(RegisterProjection2DGSPacked)
     _register_autograd(RegisterRasterizeToPixels3DGS)
+    _register_autograd(RegisterRasterizeToPixels3DGSMedianDepth)
     _register_autograd(RegisterRasterizeToPixels2DGS)
     _register_autograd(RegisterRasterizeToPixelsSparse)
     _AUTOGRAD_REGISTRATIONS_DONE = True
@@ -3220,3 +3223,115 @@ def rasterize_to_indices_in_range_2dgs(
 # already load the C extension, so by here the op schemas exist; _register_autograd is a
 # no-op for any op whose schema is absent, and the whole pass is idempotent.
 _ensure_autograd_registrations()
+
+
+def rasterize_to_pixels_3dgs_median_depth(
+    means2d: Tensor,
+    covars2d: Tensor,
+    depths: Tensor,
+    colors: Tensor,
+    normals: Tensor,
+    axis_normals: Tensor,
+    opacities: Tensor,
+    image_width: int,
+    image_height: int,
+) -> tuple[Tensor, Tensor, dict[str, Tensor | int]]:
+    """Blend projected Gaussians with the median-depth CUDA op.
+
+    ``colors`` has 1 or 3 channels. ``normals`` and ``axis_normals`` are
+    ``[N, 3]``. Depth is the ray or camera depth used to sort and to form the
+    transmittance-0.5 median. The returned median depth sends its gradient
+    only to the selected Gaussian.
+    Depths must be non-negative unless culled by the opacity threshold.
+
+    Args:
+        means2d: Projected Gaussian centers. [N, 2].
+        covars2d: Projected Gaussian covariances. [N, 2, 2].
+        depths: Gaussian depths used for sorting and depth outputs. [N].
+        colors: Gaussian colors. [N, 1] or [N, 3].
+        normals: Oriented Gaussian normals. [N, 3].
+        axis_normals: Shortest-axis Gaussian normals. [N, 3].
+        opacities: Activated Gaussian opacities. [N].
+        image_width: Image width.
+        image_height: Image height.
+
+    Returns:
+        Render colors [image_height, image_width, C], render alphas
+        [image_height, image_width, 1], and an info dictionary. Info contains
+        depth and normal maps, Gaussian radii and projected inputs, named
+        intersection tensors, and image/tile dimensions.
+    """
+
+    if colors.shape[-1] not in (1, 3):
+        raise ValueError(
+            f"Median-depth colors must have 1 or 3 channels, got {colors.shape[-1]}"
+        )
+    _, tile_radii, radius = _median_depth_tile_inputs(means2d, covars2d, opacities)
+    conics = _inverse_cov2d(covars2d)
+    # The compositor samples integer pixel coordinates. AccuTile uses its
+    # actual centers, conics, and opacity cutoff to bound contributing tiles.
+    tile_width, tile_height = (image_width + 15) // 16, (image_height + 15) // 16
+    isect_ids, flatten_ids = isect_tiles(
+        means2d.detach().float()[None],
+        tile_radii[None],
+        depths.detach().float()[None],
+        16,
+        tile_width,
+        tile_height,
+        conics=conics.detach().float()[None],
+        opacities=opacities.detach().float()[None],
+    )
+    isect_offsets = (
+        isect_offset_encode(isect_ids, 1, tile_width, tile_height)
+        .flatten()
+        .to(torch.int32)
+    )
+    # Median-depth kernels consume int32 isect_offsets with a final end sentinel.
+    isect_offsets = torch.cat(
+        (isect_offsets, isect_offsets.new_full((1,), flatten_ids.numel()))
+    )
+    features = torch.cat(
+        (colors, depths[:, None], normals, axis_normals, depths[:, None].square()),
+        dim=-1,
+    )
+    packed = [
+        tensor.float().contiguous() for tensor in (means2d, conics, features, opacities)
+    ]
+    (
+        render_colors,
+        render_alphas,
+        depth,
+        mean_depth,
+        variance,
+        normal,
+        axis_normal,
+        _out,
+        _remaining,
+        last,
+        median_id,
+        contributors,
+    ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_median_depth")(
+        *packed, flatten_ids, isect_offsets, image_width, image_height
+    )
+    info = {
+        "depth": depth,
+        "mean_depth": mean_depth,
+        "depth_variance": variance,
+        "normal": normal,
+        "axis_normal": axis_normal,
+        "radii": radius,
+        "median_ids": median_id.view(image_height, image_width),
+        "last_ids": last.view(image_height, image_width),
+        "contributors": contributors.view(image_height, image_width),
+        "means2d": means2d,
+        "conics": packed[1],
+        "opacities": packed[3],
+        "flatten_ids": flatten_ids,
+        "isect_offsets": isect_offsets,
+        "image_width": image_width,
+        "image_height": image_height,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "tile_size": 16,
+    }
+    return render_colors, render_alphas, info
