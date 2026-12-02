@@ -180,7 +180,7 @@ void launch_quat_scale_to_covar_preci_fwd_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t offset, count;
-        std::tie(offset, count) = chunk(n_elements, device_id);
+        std::tie(offset, count) = partition::range(n_elements, device_id);
         unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
         if(blocks > 0)
         {
@@ -386,7 +386,7 @@ void launch_quat_scale_to_covar_preci_bwd_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t offset, count;
-        std::tie(offset, count) = chunk(n_elements, device_id);
+        std::tie(offset, count) = partition::range(n_elements, device_id);
         unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
         if(blocks > 0)
         {

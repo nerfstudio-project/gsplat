@@ -487,7 +487,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernels(
                 auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
                 int64_t block_offset, block_count;
-                std::tie(block_offset, block_count) = chunk(n_tiles, device_id);
+                std::tie(block_offset, block_count) = partition::range(n_tiles, device_id);
                 if(block_count > 0)
                 {
                     const dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};

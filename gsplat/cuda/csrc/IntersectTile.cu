@@ -735,7 +735,7 @@ void launch_intersect_tile_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t offset, count;
-        std::tie(offset, count) = aligned_chunk(threads, n_elements, device_id);
+        std::tie(offset, count) = partition::aligned_range(threads, n_elements, device_id);
         unsigned int blocks     = static_cast<unsigned int>(gsplat::ceil_div<int64_t>(count, threads));
         if(blocks > 0)
         {
@@ -955,7 +955,7 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
         int64_t *device_tiles_per_block = device_cum_tiles_per_block[device_id];
 
         size_t key_offset, key_count;
-        std::tie(key_offset, key_count) = chunk(total_tile_keys, device_id);
+        std::tie(key_offset, key_count) = partition::range(total_tile_keys, device_id);
         const int64_t key_start         = static_cast<int64_t>(key_offset);
         const int64_t key_end           = static_cast<int64_t>(key_offset + key_count);
 
@@ -1039,7 +1039,7 @@ std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         size_t key_offset, key_count;
-        std::tie(key_offset, key_count) = chunk(total_tile_keys, device_id);
+        std::tie(key_offset, key_count) = partition::range(total_tile_keys, device_id);
         const int64_t key_start         = static_cast<int64_t>(key_offset);
         const int64_t key_end           = static_cast<int64_t>(key_offset + key_count);
         const int64_t isect_offset      = device_intersection_offsets[device_id];
@@ -1245,7 +1245,7 @@ void launch_intersect_offset_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t offset, count;
-        std::tie(offset, count) = chunk(n_elements, device_id);
+        std::tie(offset, count) = partition::range(n_elements, device_id);
         unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
         if(blocks > 0)
         {
