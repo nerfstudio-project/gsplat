@@ -106,12 +106,14 @@ def _ensure_autograd_registrations() -> None:
     )
     from ._shortest_axis import RegisterShortestAxisNormals
     from ._rpc_projection import RegisterRPCProjection
+    from ._rpc_render_parameters import RegisterRPCRenderParameters
 
     _register_autograd(RegisterFusedWrappingLoss)
     _register_autograd(RegisterSampleRays)
     _register_autograd(RegisterSurfaceNormals)
     _register_autograd(RegisterShortestAxisNormals)
     _register_autograd(RegisterRPCProjection)
+    _register_autograd(RegisterRPCRenderParameters)
     _register_autograd(RegisterSphericalHarmonics)
     _register_autograd(RegisterSphericalHarmonicsL0)
     _register_autograd(RegisterSphericalHarmonicsL1Plus)

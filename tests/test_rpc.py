@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from gsplat.cuda._rpc_projection import rpc_projection
+from gsplat.cuda._rpc_render_parameters import rpc_render_parameters
 from gsplat.rpc import (
     approximate_pinhole,
     ecef_to_geodetic,
@@ -428,3 +429,53 @@ def test_fused_rpc_origin_and_position_finite_differences():
             torch.testing.assert_close(
                 analytical.reshape(-1)[index].double(), numerical, atol=2e-5, rtol=2e-4
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("count,output", [(0, 2), (1, 0), (257, 1), (257, 2)])
+def test_rpc_render_parameters_partial_gradients(count, output):
+    gpu_device = torch.device("cuda:0")
+    generator = torch.Generator().manual_seed(219)
+    raw = [
+        torch.randn(count, 6, generator=generator),
+        torch.randn(count, 4, dtype=torch.float64, generator=generator),
+        torch.randn(count, 2, 4, dtype=torch.float64, generator=generator),
+        torch.randn(count, 12, dtype=torch.float64, generator=generator),
+        torch.randn(count, 6, dtype=torch.float64, generator=generator),
+    ]
+    # Slice after uploading to exercise strided CUDA inputs.
+    ref_leaves = [value[..., ::2].requires_grad_() for value in raw]
+    leaves = [value.to(gpu_device)[..., ::2].requires_grad_() for value in raw]
+    expected = rpc_render_parameters(*ref_leaves)
+    actual = rpc_render_parameters(*leaves)
+    assert not actual[3].requires_grad
+    torch.testing.assert_close(actual, expected, check_device=False)
+    # Each sum supplies a zero-stride gradient to just one output.
+    ref_grads = torch.autograd.grad(
+        expected[output].sum(), ref_leaves, allow_unused=True
+    )
+    grads = torch.autograd.grad(actual[output].sum(), leaves, allow_unused=True)
+    torch.testing.assert_close(grads, ref_grads, check_device=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_rpc_render_parameters_validity_before_float32_cast():
+    # Tiny negative depths round to -0 in float32 but must remain invalid.
+    gpu_device = torch.device("cuda:0")
+    means = torch.zeros(6, 3, device=gpu_device)
+    samples = torch.zeros(6, 6, dtype=torch.float64)
+    samples[:, 3] = 1
+    samples[:, 0] = torch.tensor([1e-100, -1e-100, 0, 0, 0, 0], dtype=torch.float64)
+    geodetic = torch.zeros(6, 3, dtype=torch.float64)
+    geodetic[:, 2] = torch.tensor([0, 0, -1, 1, -1.0001, 1.0001], dtype=torch.float64)
+    result = rpc_render_parameters(
+        means,
+        torch.zeros(6, 2, device=gpu_device, dtype=torch.float64),
+        torch.zeros(6, 2, 2, device=gpu_device, dtype=torch.float64),
+        samples.to(gpu_device),
+        geodetic.to(gpu_device),
+        (-1.0, 1.0),
+    )
+    torch.testing.assert_close(
+        result[3].cpu(), torch.tensor([0, 1, 1, 1, 0, 0], dtype=torch.float32)
+    )
