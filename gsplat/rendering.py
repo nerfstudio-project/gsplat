@@ -1711,3 +1711,43 @@ def rasterization_2dgs_inria_wrapper(
         "gaussian_ids": None,
     }
     return (render_colors, render_alphas), meta
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def wrapping_surface_normals(
+    depth: Tensor,
+    *,
+    camtoworlds: Optional[Tensor] = None,
+    Ks: Optional[Tensor] = None,
+    rays: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Surface normal of a median-depth map.
+
+    Pinhole and ortho cameras use :func:`gsplat.utils.depth_to_normal`. RPC
+    batches lift ``origin + depth * direction`` and take finite differences
+    facing the ray origin.
+    """
+
+    if rays is not None:
+        from .cuda._wrapping_images import surface_normals
+
+        return surface_normals(depth, rays)
+    if camtoworlds is None or Ks is None:
+        raise ValueError(
+            "A pinhole normal needs camtoworlds and Ks, or an RPC ray image"
+        )
+    from .utils import depth_to_normal
+
+    normals = depth_to_normal(depth[..., None], camtoworlds, Ks)
+    return normals, normals.norm(dim=-1) > 0

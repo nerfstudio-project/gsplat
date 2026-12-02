@@ -149,3 +149,40 @@ def test_sample_rays_rejects_planar_storage_disguised_as_nhwc():
     rays = torch.zeros(1, 6, 3, 4).permute(0, 2, 3, 1)
     with pytest.raises(ValueError, match="interleaved NHWC"):
         sample_rays(rays, torch.zeros(1, 2, 2))
+
+
+# NHWC staging
+
+
+def ray_image(batch, height, width, scale=1.0):
+    row, col = torch.meshgrid(torch.arange(height), torch.arange(width), indexing="ij")
+    rays = torch.stack((col, row, row * 0, row * 0, row * 0, row * 0 + 1), -1).float()
+    rays[..., :3] *= scale
+    rays[..., 3:] *= scale
+    return rays[None].expand(batch, -1, -1, -1).clone()
+
+
+def test_nhwc_upload_preserves_layout_and_rows(monkeypatch):
+    from gsplat.cuda import _wrapper
+
+    image = torch.arange(2 * 35 * 37 * 6, dtype=torch.float32).reshape(2, 35, 37, 6)
+
+    def upload(source, device):
+        assert source.shape == (2, 1, 35, 37 * 6)
+        assert source.data_ptr() == image.data_ptr()
+        return source.clone()
+
+    monkeypatch.setattr(_wrapper, "_make_lazy_cuda_func", lambda name: upload)
+    actual = stage_image_for_rendering(image, "cuda", channels_last=True)
+    torch.testing.assert_close(actual, image)
+    assert actual.is_contiguous()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_nhwc_ray_upload():
+    gpu_device = torch.device("cuda:0")
+    pytest.importorskip("gsplat.csrc")
+    image = ray_image(2, 35, 37).pin_memory()
+    actual = stage_image_for_rendering(image, gpu_device, channels_last=True)
+    torch.testing.assert_close(actual.cpu(), image)
+    assert actual.is_contiguous()

@@ -86,6 +86,7 @@ from .rendering import (
     RenderMode,
     rasterization,
     rasterization_2dgs,
+    wrapping_surface_normals,
     rasterization_2dgs_inria_wrapper,
     rasterization_inria_wrapper,
 )
@@ -139,6 +140,7 @@ __all__ = [
     "RenderMode",
     "rasterization",
     "rasterization_2dgs",
+    "wrapping_surface_normals",
     "rasterization_inria_wrapper",
     "spherical_harmonics",
     "spherical_harmonics_l0",
