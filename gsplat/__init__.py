@@ -64,6 +64,20 @@ from .cuda._wrapper import (
 from .exporter import export_splats
 from .cuda._ray_sampling import sample_rays
 from .optimizers import SelectiveAdam
+from .rpc import (
+    RPCModel,
+    approximate_pinhole,
+    enu_to_geodetic,
+    geodetic_to_enu,
+    load_rpc,
+    ray_surface_normals,
+    rays_from_height_bank,
+    rpc_from_mapping,
+    rpc_localize,
+    rpc_project,
+    rpc_project_enu,
+    solve_rpc_offsets,
+)
 from .rendering import (
     RasterizeMode,
     RendererConfig,
@@ -157,6 +171,18 @@ __all__ = [
     "rasterize_to_pixels_eval3d",
     "rasterize_to_pixels_sparse",
     "export_splats",
+    "RPCModel",
+    "approximate_pinhole",
+    "enu_to_geodetic",
+    "geodetic_to_enu",
+    "load_rpc",
+    "ray_surface_normals",
+    "rays_from_height_bank",
+    "rpc_from_mapping",
+    "rpc_localize",
+    "rpc_project",
+    "rpc_project_enu",
+    "solve_rpc_offsets",
     "__version__",
     "has_2dgs",
     "has_3dgs",
