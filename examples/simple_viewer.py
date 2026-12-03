@@ -39,6 +39,33 @@ import gsplat.experimental as experimental
 from nerfview import CameraState, RenderTabState, apply_float_colormap
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 
+# Stock near/far. A cloud that fits inside this keeps the built-in camera.
+_DEFAULT_FAR = 1e2
+
+
+def frame_for_means(
+    means: torch.Tensor, default_far: float = _DEFAULT_FAR
+) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    """Return look-at, eye, near, and far when the cloud does not fit in ``default_far``.
+
+    The eye sits south of the centre and a little above it, in the same
+    coordinates as ``means``. ``None`` means the cloud fits in the viewer's
+    built-in far plane, so the caller should leave the camera alone.
+    """
+
+    center = means.detach().float().mean(dim=0).cpu().numpy()
+    offset = means.detach().float().cpu().numpy() - center
+    extent = float(np.linalg.norm(offset, axis=-1).max())
+    if extent <= default_far:
+        return None
+    # A few far Gaussians must not push the camera out until the view is sky.
+    span = float(np.quantile(np.linalg.norm(offset[:, :2], axis=-1), 0.9))
+    span = max(span, 1.0)
+    eye = center + np.array([0.0, -0.8 * span, 0.55 * span], dtype=np.float64)
+    near = max(0.05, 1e-3 * span)
+    far = max(8.0 * extent, 4.0 * span)
+    return center, eye, near, far
+
 
 def main(local_rank: int, world_rank, world_size: int, args):
     torch.manual_seed(42)
@@ -164,7 +191,12 @@ def main(local_rank: int, world_rank, world_size: int, args):
             scales_raw.append(ckpt["scales"])  # raw log-space
             opacities_raw.append(ckpt["opacities"])  # raw logit-space
             sh0.append(ckpt["sh0"])
-            shN.append(ckpt["shN"])
+            # Degree-0 checkpoints store sh0 only. An empty band keeps the
+            # same cat as a file that already has higher-order coefficients.
+            if "shN" in ckpt:
+                shN.append(ckpt["shN"])
+            else:
+                shN.append(ckpt["sh0"][:, :0, :])
         means = torch.cat(means, dim=0)
         quats = torch.cat(quats_list, dim=0)
         scales_raw = torch.cat(scales_raw, dim=0)
@@ -260,11 +292,14 @@ def main(local_rank: int, world_rank, world_size: int, args):
             if args.use_gaussian_render_inference_scene:
                 ret = inference_renderer.render(**render_kwargs)
             else:
+                opacities = splats["opacities"].sigmoid()
+                if args.opacity_scale != 1.0:
+                    opacities = (opacities * args.opacity_scale).clamp(max=1.0 - 1e-4)
                 render_colors_out, render_alphas_out, render_info = rasterization(
                     splats["means"],
                     splats["quats"],
                     splats["scales"].exp(),
-                    splats["opacities"].sigmoid(),
+                    opacities,
                     splats.get("colors", splats.get("sh0")),
                     **render_kwargs,
                 )
@@ -287,6 +322,13 @@ def main(local_rank: int, world_rank, world_size: int, args):
         if render_tab_state.render_mode == "rgb":
             render_colors = render_colors_out[0, ..., 0:3].clamp(0, 1)
             renders = render_colors.cpu().numpy()
+            _render_count["n"] += 1
+            if _render_count["n"] <= 2:
+                print(
+                    f"render mean={float(renders.mean()):.3f} "
+                    f"camera={c2w[:3, 3].detach().cpu().tolist()}",
+                    flush=True,
+                )
         elif render_tab_state.render_mode in ["depth(accumulated)", "depth(expected)"]:
             depth = render_colors_out[0, ..., 0:1]
             if render_tab_state.normalize_nearfar:
@@ -311,6 +353,16 @@ def main(local_rank: int, world_rank, world_size: int, args):
             )
         return renders
 
+    median_opacity = float(splats["opacities"].detach().sigmoid().median())
+    if median_opacity <= 0.011 and args.opacity_scale == 1.0:
+        print(
+            "Median opacity is 0.01. The checkpoint was saved on an "
+            "opacity-reset step, so the picture is nearly black. "
+            "Pass --opacity-scale 20 to see the colours. The file is not modified.",
+            flush=True,
+        )
+    _render_count = {"n": 0}
+    framed = frame_for_means(means)
     server = viser.ViserServer(port=args.port, verbose=False)
     viewer_kwargs = dict(
         server=server,
@@ -318,6 +370,36 @@ def main(local_rank: int, world_rank, world_size: int, args):
         output_dir=Path(args.output_dir),
         mode="rendering",
     )
+    if framed is not None:
+        center, eye, near, far = framed
+        server.scene.set_up_direction("+z")
+        server.initial_camera.position = eye
+        server.initial_camera.look_at = center
+        server.initial_camera.up = (0.0, 0.0, 1.0)
+        server.initial_camera.near = near
+        server.initial_camera.far = far
+        viewer_kwargs["near_plane"] = near
+        viewer_kwargs["far_plane"] = far
+
+        @server.on_client_connect
+        def _(client: viser.ClientHandle) -> None:
+            client.camera.up_direction = (0.0, 0.0, 1.0)
+            client.camera.near = near
+            client.camera.far = far
+            client.camera.max_orbit_distance = far
+            client.camera.position = eye
+            client.camera.look_at = center
+            print(
+                f"client camera at {np.asarray(eye).round(1).tolist()} "
+                f"looking at {np.asarray(center).round(1).tolist()}",
+                flush=True,
+            )
+
+        print(
+            f"Cloud extends past {_DEFAULT_FAR:g}; camera framed to it. "
+            f"near={near:.3f} far={far:.1f}",
+            flush=True,
+        )
     if args.use_gaussian_render_inference_scene:
         viewer_kwargs["render_modes"] = ("rgb",)
     _ = GsplatViewer(**viewer_kwargs)
@@ -337,7 +419,14 @@ if __name__ == "__main__":
         --output_dir results/garden/ \
         --port 8082
     """
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description=(
+            "View a Gaussian checkpoint or PLY with a free pinhole camera and "
+            "the stored spherical-harmonic colours. This does not use the "
+            "satellite RPC wrapping renderer. Large scenes are framed "
+            "automatically with scaled near/far planes."
+        )
+    )
     parser.add_argument(
         "--output_dir", type=str, default="results/", help="where to dump outputs"
     )
@@ -345,11 +434,36 @@ if __name__ == "__main__":
         "--scene_grid", type=int, default=1, help="repeat the scene into a grid of NxN"
     )
     parser.add_argument(
-        "--ckpt", type=str, nargs="+", default=None, help="path to the .pt file"
+        "--ckpt",
+        type=str,
+        nargs="+",
+        default=None,
+        help=(
+            "Path to one or more .pt checkpoints. Each file's 'splats' entry "
+            "needs means, quats, log scales, opacity logits, and sh0. shN is "
+            "used when present; a degree-0 file without shN still loads."
+        ),
+    )
+    parser.add_argument(
+        "--opacity-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Display-only multiplier on sigmoid opacity. 1 shows the saved "
+            "values and does not write the file. A checkpoint saved on an "
+            "opacity-reset step has every opacity at 0.01 and looks empty; "
+            "raise this to see the coloured cloud."
+        ),
     )
     parser.add_argument("--ply", type=str, default=None, help="path to a 3DGS PLY file")
     parser.add_argument(
-        "--port", type=int, default=8080, help="port for the viewer server"
+        "--port",
+        type=int,
+        default=8080,
+        help=(
+            "Starting port for the viewer server. Default 8080. If occupied, "
+            "the server tries higher ports; use the URL printed at startup."
+        ),
     )
     parser.add_argument(
         "--with_ut", action="store_true", help="use uncentered transform"

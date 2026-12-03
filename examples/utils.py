@@ -106,27 +106,48 @@ class AppearanceOptModule(torch.nn.Module):
         from gsplat.cuda._torch_impl import _eval_sh_bases_fast
 
         C, N = dirs.shape[:2]
+        # Flatten (Gaussian, camera) rows so concatenation, SH, and the MLP
+        # partition the same rows across GPUs.
         # Camera embeddings
         if embed_ids is None:
-            embeds = torch.zeros(C, self.embed_dim, device=features.device)
+            view_codes = torch.zeros(C, self.embed_dim, device=features.device)
         else:
-            embeds = self.embeds(embed_ids)  # [C, D2]
-        embeds = embeds[:, None, :].expand(-1, N, -1)  # [C, N, D2]
+            view_codes = self.embeds(embed_ids)  # [C, D2]
         # GS features
-        features = features[None, :, :].expand(C, -1, -1)  # [C, N, D1]
+        features = (
+            features[:, None, :].expand(N, C, -1).reshape(N * C, features.shape[-1])
+        )  # [N*C, D1]
         # View directions
-        dirs = F.normalize(dirs, dim=-1)  # [C, N, 3]
+        dirs = dirs.transpose(0, 1).reshape(N * C, 3)
+        dirs = F.normalize(dirs, dim=-1)  # [N*C, 3]
         num_bases_to_use = (sh_degree + 1) ** 2
         num_bases = (self.sh_degree + 1) ** 2
-        sh_bases = torch.zeros(C, N, num_bases, device=features.device)  # [C, N, K]
-        sh_bases[:, :, :num_bases_to_use] = _eval_sh_bases_fast(num_bases_to_use, dirs)
-        # Get colors
+        sh_bases = torch.zeros(N * C, num_bases, device=features.device)  # [N*C, K]
+        sh_bases[:, :num_bases_to_use] = _eval_sh_bases_fast(num_bases_to_use, dirs)
+        # Project features and SH, then add each camera's shared view contribution.
+        first_layer = self.color_head[0]
+        hidden_dim = first_layer.out_features
+        hidden = torch.cat([features, sh_bases], dim=-1)
+        feature_weight = first_layer.weight[:, self.embed_dim :]
+        hidden = F.linear(hidden, feature_weight, first_layer.bias)
         if self.embed_dim > 0:
-            h = torch.cat([embeds, features, sh_bases], dim=-1)  # [C, N, D1 + D2 + K]
-        else:
-            h = torch.cat([features, sh_bases], dim=-1)
-        colors = self.color_head(h)
-        return colors
+            view_weight = first_layer.weight[:, : self.embed_dim]
+            view_bias = F.linear(view_codes, view_weight)
+            # Broadcast in 2D so backward reduces Gaussian rows.
+            hidden = hidden.reshape(N, C * hidden_dim) + view_bias.reshape(
+                1, C * hidden_dim
+            )
+        # Apply the in-place ReLU before reshaping so autograd does not copy
+        # the full activation to propagate an in-place update through a view.
+        activation = self.color_head[1]
+        hidden = activation(hidden)
+        remaining_layers = self.color_head[2:]
+        colors = remaining_layers(hidden.reshape(N * C, hidden_dim))
+        # Restore the public camera-first shape without moving Gaussian rows.
+        return colors.reshape(N, C, 3).transpose(0, 1)
+
+
+SH_C0 = 0.28209479177387814
 
 
 def rotation_6d_to_matrix(d6: Tensor) -> Tensor:

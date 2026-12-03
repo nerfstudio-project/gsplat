@@ -42,7 +42,7 @@ def _dense(scene, width, height, tile_size, num_depth_samples):
     means2d, conics, opacities, radii, depths = scene
     C = means2d.shape[0]
     th, tw = grid(width, height, tile_size)
-    _tpg, isect_ids, flatten_ids = isect_tiles(
+    isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tw, th, n_images=C
     )
     isect_offsets = isect_offset_encode(isect_ids, C, tw, th)

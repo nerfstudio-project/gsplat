@@ -445,3 +445,220 @@ def av_train_env(monkeypatch, tmp_path):
         result_dir=result_dir,
         monkeypatch=monkeypatch,
     )
+
+
+@pytest.fixture
+def make_rpc():
+    from gsplat.rpc import rpc_from_mapping
+
+    def _coeff(index, value):
+        coeff = [0.0] * 20
+        coeff[index] = value
+        return coeff
+
+    def _rpc(height_term=0.0, samp_off=16.0, line_off=16.0):
+        den = _coeff(0, 1.0)
+        return rpc_from_mapping(
+            {
+                "sampNum": [
+                    a + b for a, b in zip(_coeff(1, 1.0), _coeff(3, height_term))
+                ],
+                "sampDen": den,
+                "lineNum": _coeff(2, 1.0),
+                "lineDen": den,
+                "lonOff": 10.0,
+                "latOff": 20.0,
+                "hOff": 100.0,
+                "lonScale": 0.01,
+                "latScale": 0.01,
+                "hScale": 50.0,
+                "sampOff": samp_off,
+                "lineOff": line_off,
+                "sampScale": 400.0,
+                "lineScale": 400.0,
+            }
+        )
+
+    return _rpc
+
+
+@pytest.fixture
+def write_rpc():
+    import json
+    from pathlib import Path
+
+    def _write_rpc(path: Path, rpc) -> None:
+        payload = {
+            "sampNum": rpc.samp_num.tolist(),
+            "sampDen": rpc.samp_den.tolist(),
+            "lineNum": rpc.line_num.tolist(),
+            "lineDen": rpc.line_den.tolist(),
+            "lonOff": float(rpc.lon_off),
+            "latOff": float(rpc.lat_off),
+            "hOff": float(rpc.alt_off),
+            "lonScale": float(rpc.lon_scale),
+            "latScale": float(rpc.lat_scale),
+            "hScale": float(rpc.alt_scale),
+            "sampOff": float(rpc.samp_off),
+            "lineOff": float(rpc.line_off),
+            "sampScale": float(rpc.samp_scale),
+            "lineScale": float(rpc.line_scale),
+        }
+        path.write_text(json.dumps(payload))
+
+    return _write_rpc
+
+
+@pytest.fixture
+def satellite_pattern():
+    from gsplat.rpc import geodetic_to_enu, rpc_localize
+
+    def _pattern(rpc, size=32, height=100.0):
+        origin = torch.tensor([10.0, 20.0, 100.0])
+        rows, cols = torch.meshgrid(
+            torch.arange(size), torch.arange(size), indexing="ij"
+        )
+        pixels = torch.stack((cols, rows), dim=-1).reshape(-1, 2).double()
+        geodetic = rpc_localize(rpc, pixels, height)
+        enu = geodetic_to_enu(geodetic, origin.double())
+        tone = (
+            0.5 + 0.25 * torch.sin(enu[:, 0] / 3.0) + 0.15 * torch.cos(enu[:, 1] / 3.0)
+        )
+        image = tone.reshape(size, size).clamp(0.05, 0.95)
+        return image.unsqueeze(-1).expand(-1, -1, 3).contiguous()
+
+    return _pattern
+
+
+@pytest.fixture
+def make_satellite_scene(make_rpc, write_rpc, satellite_pattern):
+    import json
+    from pathlib import Path
+    from datetime import datetime, timezone
+    from gsplat.rpc import geodetic_to_enu, rpc_localize, rpc_project
+
+    _rpc = make_rpc
+    _write_rpc = write_rpc
+    _pattern = satellite_pattern
+
+    def _write_ppm(path: Path, image: torch.Tensor) -> None:
+        values = (image.clamp(0, 1) * 255).to(torch.int64)
+        height, width = values.shape[:2]
+        body = " ".join(str(int(item)) for item in values.reshape(-1))
+        path.write_text(f"P3\n{width} {height}\n255\n{body}\n")
+
+    def _scene(tmp_path: Path) -> Path:
+        first, second = _rpc(0.0), _rpc(1.0)
+        _write_ppm(tmp_path / "view_a.ppm", _pattern(first))
+        _write_ppm(tmp_path / "view_b.ppm", _pattern(second))
+        _write_ppm(tmp_path / "ignored.ppm", _pattern(first))
+        _write_rpc(tmp_path / "view_a.json", first)
+        _write_rpc(tmp_path / "view_b.json", second)
+        _write_rpc(tmp_path / "ignored.json", first)
+        (tmp_path / "view_a_sun.json").write_text(
+            json.dumps({"azimuth_deg": 180.0, "elevation_deg": 50.0})
+        )
+        noon = (
+            datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        (tmp_path / "view_b_sun.json").write_text(json.dumps({"timestamp": noon}))
+        (tmp_path / "ignored_sun.json").write_text(
+            json.dumps({"azimuth_deg": 0.0, "elevation_deg": 10.0})
+        )
+        (tmp_path / "views.txt").write_text("view_a.ppm\nview_b.ppm\n")
+        ties = []
+        location = torch.tensor([[10.0, 20.0, 100.0]], dtype=torch.float64)
+        for view, rpc in enumerate((first, second)):
+            pixel = rpc_project(rpc, location)[0]
+            ties.append(
+                {
+                    "view": view,
+                    "lon": 10.0,
+                    "lat": 20.0,
+                    "alt": 100.0,
+                    "column": float(pixel[0]),
+                    "row": float(pixel[1]),
+                }
+            )
+        (tmp_path / "ties.json").write_text(json.dumps(ties))
+        return tmp_path
+
+    return _scene
+
+
+@pytest.fixture
+def satellite_config():
+    from pathlib import Path
+    from satellite_trainer import Config
+
+    def _config(tmp_path: Path, **overrides) -> Config:
+        cfg = Config(
+            data_dir=str(tmp_path),
+            origin_lon=10.0,
+            origin_lat=20.0,
+            origin_alt=100.0,
+            east_m=16.0,
+            north_m=16.0,
+            height_min=80.0,
+            height_max=120.0,
+            result_dir=str(tmp_path / "results"),
+            image_list=str(tmp_path / "views.txt"),
+            steps=1,
+            seed_count=16,
+            plane_resolution_m=8.0,
+            plane_height_step_m=20.0,
+            plane_window=3,
+            plane_smooth=1,
+            plane_jitter_m=0.0,
+            plane_min_score=0.2,
+            crop_mode="overlap",
+            match_luminance=False,
+            app_opt=False,
+            rpcgs_appearance=False,
+        )
+        for key, value in overrides.items():
+            setattr(cfg, key, value)
+        return cfg
+
+    return _config
+
+
+@pytest.fixture
+def make_source_scene(make_rpc, write_rpc):
+    import numpy as np
+
+    _rpc = make_rpc
+    _write_rpc = write_rpc
+
+    def _source_scene(tmp_path):
+        values = np.arange(64, dtype=np.float32).reshape(8, 8) + 1
+        image = np.stack((values, values[::-1] * 2, values.T * 3), axis=-1)
+        np.save(tmp_path / "view.npy", image)
+        _write_rpc(tmp_path / "view.json", _rpc(samp_off=4.0, line_off=4.0))
+        return image
+
+    return _source_scene
+
+
+@pytest.fixture
+def parse_satellite_source():
+    from datasets.satellite import SatelliteParser
+
+    def _parse(tmp_path, parser=SatelliteParser, **kwargs):
+        return parser(
+            tmp_path,
+            (10.0, 20.0, 100.0),
+            4.0,
+            4.0,
+            80.0,
+            120.0,
+            image_names=["view.npy"],
+            bundle_adjust=False,
+            crop_common_overlap=False,
+            color_mode="rpcgs",
+            **kwargs,
+        )
+
+    return _parse

@@ -58,6 +58,18 @@ namespace gsplat
         func(temp_storage.get(), temp_storage_bytes, __VA_ARGS__);                \
     } while(false)
 
+// Stream-ordered CUB workspace using the CUDA async allocator.
+#define CUB_WRAPPER_ASYNC(stream, func, ...)                                         \
+    do                                                                               \
+    {                                                                                \
+        size_t temp_storage_bytes = 0;                                               \
+        void *temp_storage        = nullptr;                                         \
+        C10_CUDA_CHECK(func(temp_storage, temp_storage_bytes, __VA_ARGS__, stream)); \
+        C10_CUDA_CHECK(cudaMallocAsync(&temp_storage, temp_storage_bytes, stream));  \
+        C10_CUDA_CHECK(func(temp_storage, temp_storage_bytes, __VA_ARGS__, stream)); \
+        C10_CUDA_CHECK(cudaFreeAsync(temp_storage, stream));                         \
+    } while(false)
+
 //
 // Convenience typedefs for CUDA types
 //

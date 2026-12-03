@@ -55,7 +55,6 @@ struct Rasterization3DGSResult
     at::Tensor depths;
     at::Tensor conics;
     at::Tensor opacities;
-    at::Tensor tiles_per_gauss;
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
     at::Tensor isect_offsets;
@@ -82,7 +81,6 @@ struct TorchArgDef<Rasterization3DGSResult>
             r.depths,
             r.conics,
             r.opacities,
-            r.tiles_per_gauss,
             r.isect_ids,
             r.flatten_ids,
             r.isect_offsets,
@@ -1471,7 +1469,6 @@ Rasterization3DGSResult rasterization_3dgs(
     result.render_extra_signals = render_extra_signals;
     result.render_normals       = render_normals;
     result.means2d_absgrad      = absgrad_holder;
-    result.tiles_per_gauss      = isects.tiles_per_gauss;
     result.isect_ids            = isects.isect_ids;
     result.flatten_ids          = isects.flatten_ids;
     result.isect_offsets        = isect_offsets;
@@ -1501,7 +1498,6 @@ struct Rasterization2DGSResult
     at::Tensor ray_transforms;
     at::Tensor opacities;
     at::Tensor normals;
-    at::Tensor tiles_per_gauss;
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
     at::Tensor isect_offsets;
@@ -1532,7 +1528,6 @@ struct TorchArgDef<Rasterization2DGSResult>
             r.ray_transforms,
             r.opacities,
             r.normals,
-            r.tiles_per_gauss,
             r.isect_ids,
             r.flatten_ids,
             r.isect_offsets,
@@ -1946,7 +1941,6 @@ Rasterization2DGSResult rasterization_2dgs(
         .ray_transforms            = ray_transforms,
         .opacities                 = projected_opacities,
         .normals                   = normals,
-        .tiles_per_gauss           = isects.tiles_per_gauss,
         .isect_ids                 = isects.isect_ids,
         .flatten_ids               = isects.flatten_ids,
         .isect_offsets             = isect_offsets,

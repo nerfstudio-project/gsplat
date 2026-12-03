@@ -60,15 +60,23 @@ class GsplatViewer(Viewer):
         output_dir: Path,
         mode: Literal["rendering", "training"] = "rendering",
         render_modes: tuple = ("rgb", "depth(accumulated)", "depth(expected)", "alpha"),
+        near_plane: float | None = None,
+        far_plane: float | None = None,
     ):
         if len(render_modes) == 0:
             raise ValueError("render_modes must contain at least one mode")
         self._render_modes = render_modes
+        self._near_plane_override = near_plane
+        self._far_plane_override = far_plane
         super().__init__(server, render_fn, output_dir, mode)
         server.gui.set_panel_label("gsplat viewer")
 
     def _init_rendering_tab(self):
         self.render_tab_state = GsplatRenderTabState()
+        if self._near_plane_override is not None:
+            self.render_tab_state.near_plane = self._near_plane_override
+        if self._far_plane_override is not None:
+            self.render_tab_state.far_plane = self._far_plane_override
         self._rendering_tab_handles = {}
         self._rendering_folder = self.server.gui.add_folder("Rendering")
 
@@ -112,9 +120,14 @@ class GsplatViewer(Viewer):
                         self.render_tab_state.far_plane,
                     ),
                     min=(1e-3, 1e1),
-                    max=(1e1, 1e3),
+                    max=(1e3, 1e5),
                     step=1e-3,
-                    hint="Near and far plane for rendering.",
+                    hint=(
+                        "Near and far clip distances, in the same units as the "
+                        "Gaussian means. The far control extends to 1e5 so a "
+                        "cloud larger than a kilometre is not clipped. The "
+                        "default stays 0.01 and 100."
+                    ),
                 )
 
                 @near_far_plane_vec2.on_update

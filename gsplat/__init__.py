@@ -47,6 +47,8 @@ from .cuda._wrapper import (
     rasterize_to_pixels_2dgs,
     rasterize_to_pixels_eval3d,
     rasterize_to_pixels_sparse,
+    rasterize_to_pixels_3dgs_median_depth,
+    accumulate_pixel_error_to_gaussians,
     spherical_harmonics,
     spherical_harmonics_l0,
     spherical_harmonics_l1_plus,
@@ -62,7 +64,22 @@ from .cuda._wrapper import (
     RowOffsetStructuredSpinningLidarModelParametersExt,
 )
 from .exporter import export_splats
+from .cuda._ray_sampling import sample_rays
 from .optimizers import SelectiveAdam
+from .rpc import (
+    RPCModel,
+    approximate_pinhole,
+    enu_to_geodetic,
+    geodetic_to_enu,
+    load_rpc,
+    ray_surface_normals,
+    rays_from_height_bank,
+    rpc_from_mapping,
+    rpc_localize,
+    rpc_project,
+    rpc_project_enu,
+    solve_rpc_offsets,
+)
 from .rendering import (
     RasterizeMode,
     RendererConfig,
@@ -71,6 +88,8 @@ from .rendering import (
     RenderMode,
     rasterization,
     rasterization_2dgs,
+    wrapping_rasterization,
+    wrapping_surface_normals,
     rasterization_2dgs_inria_wrapper,
     rasterization_inria_wrapper,
 )
@@ -92,9 +111,25 @@ from .losses import (
     ssim_loss,
     torch_ssim_loss,
     total_variation_loss,
+    oriented_normal_loss,
+    shortest_axis_normal_loss,
+    depth_distortion_loss,
+    sun_shadow_factor,
+    apply_in_shadow_color,
+    sun_direction_enu,
 )
-from .losses_fused import FusedGaussianLosses
+from .losses_fused import (
+    FusedGaussianLosses,
+    stage_image_for_rendering,
+    fused_wrapping_loss,
+)
 from .strategy import DefaultStrategy, MCMCStrategy, Strategy
+from .init_utils import (
+    median_projected_color,
+    plane_sweep_seeds,
+    seed_gaussian_attributes,
+)
+from .strategy.ops import flip_clone, prune_long_axis, spacing_split
 from .version import __version__
 from .cuda._lidar import (
     compute_angles_to_columns_map as compute_lidar_angles_to_columns_map,
@@ -104,6 +139,7 @@ from .cuda._lidar import (
 )
 
 __all__ = [
+    "sample_rays",
     "color_correct_affine",
     "color_correct_quadratic",
     "PngCompression",
@@ -120,6 +156,22 @@ __all__ = [
     "RenderMode",
     "rasterization",
     "rasterization_2dgs",
+    "wrapping_rasterization",
+    "wrapping_surface_normals",
+    "rasterize_to_pixels_3dgs_median_depth",
+    "accumulate_pixel_error_to_gaussians",
+    "oriented_normal_loss",
+    "shortest_axis_normal_loss",
+    "depth_distortion_loss",
+    "sun_shadow_factor",
+    "apply_in_shadow_color",
+    "sun_direction_enu",
+    "plane_sweep_seeds",
+    "median_projected_color",
+    "seed_gaussian_attributes",
+    "flip_clone",
+    "spacing_split",
+    "prune_long_axis",
     "rasterization_inria_wrapper",
     "spherical_harmonics",
     "spherical_harmonics_l0",
@@ -152,6 +204,18 @@ __all__ = [
     "rasterize_to_pixels_eval3d",
     "rasterize_to_pixels_sparse",
     "export_splats",
+    "RPCModel",
+    "approximate_pinhole",
+    "enu_to_geodetic",
+    "geodetic_to_enu",
+    "load_rpc",
+    "ray_surface_normals",
+    "rays_from_height_bank",
+    "rpc_from_mapping",
+    "rpc_localize",
+    "rpc_project",
+    "rpc_project_enu",
+    "solve_rpc_offsets",
     "__version__",
     "has_2dgs",
     "has_3dgs",
@@ -161,6 +225,8 @@ __all__ = [
     "has_losses",
     "has_reloc",
     "FusedGaussianLosses",
+    "stage_image_for_rendering",
+    "fused_wrapping_loss",
     "gaussian_scale_reg",
     "gaussian_density_reg",
     "gaussian_z_scale_reg",

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import numpy as np
 from typing import TYPE_CHECKING, Callable, Dict, List, Union
@@ -179,6 +180,8 @@ def split(
     mask: Tensor,
     revised_opacity: bool = False,
     scene: Scene | None = None,
+    noise_layout: str = "batch",
+    selection: Tensor | None = None,
 ):
     """Inplace split the Gaussian with the given mask.
 
@@ -188,32 +191,66 @@ def split(
         mask: A boolean mask to split the Gaussians.
         revised_opacity: Whether to use revised opacity formulation
           from arXiv:2404.06109. Default: False.
+        noise_layout: ``batch`` draws ``(2, N, 3)`` and groups the two samples.
+          ``point`` draws ``(N, 2, 3)`` and keeps both children of a parent
+          together, including that parent's other parameters.
+        selection: Parent indices for ``point`` layout, highest score first.
+          The default uses the True entries of ``mask`` in index order. ``batch``
+          ignores this and keeps the index order.
     """
     device = mask.device
-    sel = torch.where(mask)[0]
+    if selection is None or noise_layout != "point":
+        sel = torch.where(mask)[0]
+    else:
+        sel = selection.to(device=device, dtype=torch.long)
+        if (
+            sel.ndim != 1
+            or int(sel.numel()) != int(mask.sum())
+            or not bool(mask[sel].all())
+        ):
+            raise ValueError("split selection must list each True mask entry once")
     rest = torch.where(~mask)[0]
+
+    def child_rows(rows: Tensor) -> Tensor:
+        if noise_layout == "point":
+            return rows.repeat_interleave(2, dim=0)
+        repeats = [2] + [1] * (rows.dim() - 1)
+        return rows.repeat(*repeats)
 
     scales = torch.exp(params["scales"][sel])
     quats = F.normalize(params["quats"][sel], dim=-1)
     rotmats = normalized_quat_to_rotmat(quats)  # [N, 3, 3]
-    samples = torch.einsum(
-        "nij,nj,bnj->bni",
-        rotmats,
-        scales,
-        torch.randn(2, len(scales), 3, device=device),
-    )  # [2, N, 3]
+    if noise_layout == "point":
+        # One (N, 2, 3) draw, then R diag(scale) applied per child. This is the
+        # rpcgs_min split. "batch" keeps the original (2, N, 3) draw.
+        noise = torch.randn(len(scales), 2, 3, device=device, dtype=scales.dtype)
+        transform = rotmats * scales[:, None, :]
+        samples = torch.einsum("nij,nkj->nki", transform, noise)
+    elif noise_layout == "batch":
+        samples = torch.einsum(
+            "nij,nj,bnj->bni",
+            rotmats,
+            scales,
+            torch.randn(2, len(scales), 3, device=device),
+        )  # [2, N, 3]
+    else:
+        raise ValueError(
+            f"split noise_layout must be 'batch' or 'point', got {noise_layout}"
+        )
 
     def param_fn(name: str, p: Tensor) -> Tensor:
-        repeats = [2] + [1] * (p.dim() - 1)
         if name == "means":
-            p_split = (p[sel] + samples).reshape(-1, 3)  # [2N, 3]
+            if noise_layout == "point":
+                p_split = (p[sel][:, None, :] + samples).reshape(-1, 3)
+            else:
+                p_split = (p[sel] + samples).reshape(-1, 3)  # [2N, 3]
         elif name == "scales":
-            p_split = torch.log(scales / 1.6).repeat(2, 1)  # [2N, 3]
+            p_split = child_rows(torch.log(scales / 1.6))
         elif name == "opacities" and revised_opacity:
             new_opacities = 1.0 - torch.sqrt(1.0 - torch.sigmoid(p[sel]))
-            p_split = torch.logit(new_opacities).repeat(repeats)  # [2N]
+            p_split = child_rows(torch.logit(new_opacities))
         else:
-            p_split = p[sel].repeat(repeats)
+            p_split = child_rows(p[sel])
         p_new = torch.cat([p[rest], p_split])
         p_new = torch.nn.Parameter(p_new, requires_grad=p.requires_grad)
         return p_new
@@ -227,9 +264,7 @@ def split(
     # update the extra running state
     for k, v in state.items():
         if isinstance(v, torch.Tensor):
-            repeats = [2] + [1] * (v.dim() - 1)
-            v_new = v[sel].repeat(repeats)
-            state[k] = torch.cat((v[rest], v_new))
+            state[k] = torch.cat((v[rest], child_rows(v[sel])))
     if scene is not None:
         scene.on_split(sel, rest)
 
@@ -509,3 +544,134 @@ def inject_noise_to_position(
     )
     noise = torch.einsum("bij,bj->bi", covars, noise)
     params["means"].add_(noise)
+
+
+@torch.no_grad()
+def flip_clone(
+    params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+    optimizers: Dict[str, torch.optim.Optimizer],
+    state: Dict[str, Tensor],
+    mask: Tensor,
+    *,
+    offset_frac: float = 0.1,
+    volume_ratio: float = 0.5,
+    scene: Scene | None = None,
+) -> int:
+    """Duplicate Gaussians, separate them along the oriented normal, and flip the clone.
+
+    Gaussian Wrapping densifies a high-error Gaussian by a second copy whose
+    normal sign is negated. Both copies shrink so their combined volume matches
+    ``volume_ratio`` of the parent. ``params`` must contain ``normal_direction``
+    ``[N, 3]`` and ``normal_sign`` ``[N]``.
+    """
+
+    if "normal_direction" not in params or "normal_sign" not in params:
+        raise KeyError("flip_clone requires normal_direction and normal_sign")
+    if mask.dtype != torch.bool or mask.shape != params["means"].shape[:1]:
+        raise ValueError("flip_clone mask must be a boolean tensor over the Gaussians")
+    if offset_frac < 0 or not 0.0 < volume_ratio <= 1.0:
+        raise ValueError("offset_frac must be >= 0 and volume_ratio must be in (0, 1]")
+    selected = int(mask.sum().item())
+    if selected == 0:
+        return 0
+    before = params["means"].shape[0]
+    duplicate(params, optimizers, state, mask, scene=scene)
+    parent = torch.where(mask)[0]
+    clone = torch.arange(before, before + selected, device=mask.device)
+    direction = F.normalize(params["normal_direction"][parent], dim=-1)
+    signed = torch.tanh(params["normal_sign"][parent])
+    normal = torch.where(signed[:, None] < -1e-6, -direction, direction)
+    rotation = normalized_quat_to_rotmat(F.normalize(params["quats"][parent], dim=-1))
+    scales = torch.exp(params["scales"][parent])
+    local = torch.einsum("nji,nj->ni", rotation, normal)
+    weights = local.square()
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    shrunk = scales * torch.exp(math.log(volume_ratio) * weights)
+    sigma = (scales * local).norm(dim=-1, keepdim=True)
+    offset = offset_frac * sigma * normal
+    log_shrunk = torch.log(shrunk.clamp_min(1e-8))
+    params["scales"][parent] = log_shrunk
+    params["scales"][clone] = log_shrunk
+    params["means"][parent] = params["means"][parent] + offset
+    params["means"][clone] = params["means"][clone] - offset
+    params["normal_sign"][clone] = -params["normal_sign"][clone]
+    return selected
+
+
+@torch.no_grad()
+def flip_sign_clone(
+    params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+    optimizers: Dict[str, torch.optim.Optimizer],
+    state: Dict[str, Tensor],
+    mask: Tensor,
+    scene: Scene | None = None,
+) -> int:
+    """Duplicate Gaussians and negate only the clone's normal sign.
+
+    The parent keeps its position and scale. :func:`flip_clone` is unchanged
+    and still separates the copies along the normal.
+    """
+
+    if "normal_sign" not in params:
+        raise KeyError("flip_sign_clone requires normal_sign")
+    if mask.dtype != torch.bool or mask.shape != params["means"].shape[:1]:
+        raise ValueError(
+            "flip_sign_clone mask must be a boolean tensor over the Gaussians"
+        )
+    selected = int(mask.sum().item())
+    if selected == 0:
+        return 0
+    before = params["means"].shape[0]
+    duplicate(params, optimizers, state, mask, scene=scene)
+    parent = torch.where(mask)[0]
+    clone = torch.arange(before, before + selected, device=mask.device)
+    params["normal_sign"][clone] = -params["normal_sign"][parent]
+    return selected
+
+
+@torch.no_grad()
+def spacing_split(
+    params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+    optimizers: Dict[str, torch.optim.Optimizer],
+    state: Dict[str, Tensor],
+    footprint: float,
+    scene: Scene | None = None,
+) -> int:
+    """Split Gaussians whose longest axis exceeds ``sqrt(footprint / N)``.
+
+    ``footprint`` is the ground area in square metres. ``params['scales']`` is
+    the log of the linear axis lengths.
+    """
+
+    if footprint <= 0:
+        raise ValueError("footprint must be positive")
+    count = params["means"].shape[0]
+    limit = math.sqrt(footprint / max(count, 1))
+    mask = torch.exp(params["scales"]).amax(dim=-1) > limit
+    selected = int(mask.sum().item())
+    if selected == 0:
+        return 0
+    split(params, optimizers, state, mask, scene=scene)
+    return selected
+
+
+@torch.no_grad()
+def prune_long_axis(
+    params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+    optimizers: Dict[str, torch.optim.Optimizer],
+    state: Dict[str, Tensor],
+    scene_scale: float,
+    *,
+    factor: float = 0.1,
+    scene: Scene | None = None,
+) -> int:
+    """Remove a Gaussian after the first opacity reset if an axis exceeds ``factor * scene_scale``."""
+
+    if scene_scale <= 0 or factor <= 0:
+        raise ValueError("scene_scale and factor must be positive")
+    mask = torch.exp(params["scales"]).amax(dim=-1) > factor * scene_scale
+    selected = int(mask.sum().item())
+    if selected == 0:
+        return 0
+    remove(params, optimizers, state, mask, scene=scene)
+    return selected

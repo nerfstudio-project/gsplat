@@ -37,6 +37,196 @@
 
 namespace gsplat
 {
+#if GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+
+namespace
+{
+    void check_rpc_projection_inputs(
+        const at::Tensor &means, const at::Tensor &covars, const at::Tensor &camera, const at::Tensor &origin
+    )
+    {
+        for(const auto &tensor: {means, covars, camera, origin})
+        {
+            CHECK_DENSE(tensor);
+            TORCH_CHECK(
+                tensor.device() == means.device() && tensor.is_contiguous(),
+                "RPC projection inputs must be contiguous tensors on the same device"
+            );
+        }
+        TORCH_CHECK(
+            means.scalar_type() == at::kFloat && covars.scalar_type() == at::kFloat,
+            "RPC means and covariance must be float32"
+        );
+        TORCH_CHECK(
+            camera.scalar_type() == at::kDouble && origin.scalar_type() == at::kDouble,
+            "RPC camera and origin must be float64"
+        );
+        TORCH_CHECK(means.dim() == 2 && means.size(1) == 3, "means must be [N,3]");
+        TORCH_CHECK(covars.sizes() == at::IntArrayRef({means.size(0), 3, 3}), "covars must be [N,3,3]");
+        TORCH_CHECK(
+            camera.sizes() == at::IntArrayRef({90}) && origin.sizes() == at::IntArrayRef({3}),
+            "camera must be [90] and origin must be [3]"
+        );
+    }
+
+    void check_rpc_projection_bwd_inputs(
+        const at::Tensor &means,
+        const at::Tensor &covars,
+        const at::Tensor &camera,
+        const at::Tensor &origin,
+        const at::Tensor &geodetic,
+        const at::optional<at::Tensor> &v_means2d,
+        const at::optional<at::Tensor> &v_covars2d,
+        const at::optional<at::Tensor> &v_geodetic
+    )
+    {
+        check_rpc_projection_inputs(means, covars, camera, origin);
+        TORCH_CHECK(
+            means.sizes() == geodetic.sizes()
+                && means.device() == geodetic.device()
+                && geodetic.scalar_type() == at::kDouble
+                && geodetic.is_contiguous(),
+            "invalid saved geodetic coordinates"
+        );
+        const int64_t N                            = geodetic.size(0);
+        const at::optional<at::Tensor> gradients[] = {v_means2d, v_covars2d, v_geodetic};
+        const std::vector<int64_t> shapes[]        = {
+            {N, 2},
+            {N, 2, 2},
+            {N, 3}
+        };
+        for(int i = 0; i < 3; ++i)
+        {
+            if(gradients[i].has_value())
+            {
+                TORCH_CHECK(
+                    gradients[i]->device() == geodetic.device()
+                        && gradients[i]->scalar_type() == at::kDouble
+                        && gradients[i]->is_contiguous()
+                        && gradients[i]->sizes() == shapes[i],
+                    "RPC projection gradients have an invalid shape, device, dtype or stride"
+                );
+            }
+        }
+    }
+} // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rpc_projection_fwd(
+    const at::Tensor &means,  // [N, 3]
+    const at::Tensor &covars, // [N, 3, 3]
+    const at::Tensor &camera, // [90]
+    const at::Tensor &origin, // [3]
+    double blur
+)
+{
+    check_rpc_projection_inputs(means, covars, camera, origin);
+    DEVICE_GUARD(means);
+    const int64_t N     = means.size(0);
+    const auto options = means.options().dtype(at::kDouble);
+    at::Tensor means2d  = at::empty({N, 2}, options);
+    at::Tensor covars2d = at::empty({N, 2, 2}, options);
+    at::Tensor geodetic = at::empty({N, 3}, options);
+    at::Tensor status   = at::empty({N}, means.options().dtype(at::kByte));
+    launch_rpc_projection_fwd_kernel(means, covars, camera, origin, blur, means2d, covars2d, geodetic, status);
+    return {means2d, covars2d, geodetic, status};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rpc_projection_fwd_privateuseone(
+    const at::Tensor &means,  // [N, 3]
+    const at::Tensor &covars, // [N, 3, 3]
+    const at::Tensor &camera, // [90]
+    const at::Tensor &origin, // [3]
+    double blur
+)
+{
+    check_rpc_projection_inputs(means, covars, camera, origin);
+    DEVICE_GUARD(means);
+    const int64_t N     = means.size(0);
+    const auto options = means.options().dtype(at::kDouble);
+    at::Tensor means2d  = at::empty({N, 2}, options);
+    at::Tensor covars2d = at::empty({N, 2, 2}, options);
+    at::Tensor geodetic = at::empty({N, 3}, options);
+    at::Tensor status   = at::empty({N}, means.options().dtype(at::kByte));
+    launch_rpc_projection_fwd_kernels(means, covars, camera, origin, blur, means2d, covars2d, geodetic, status);
+    return {means2d, covars2d, geodetic, status};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rpc_projection_bwd(
+    const at::Tensor &means,                    // [N, 3]
+    const at::Tensor &covars,                   // [N, 3, 3]
+    const at::Tensor &camera,                   // [90]
+    const at::Tensor &origin,                   // [3]
+    const at::Tensor &geodetic,                 // [N, 3]
+    const at::optional<at::Tensor> &v_means2d,  // [N, 2]
+    const at::optional<at::Tensor> &v_covars2d, // [N, 2, 2]
+    const at::optional<at::Tensor> &v_geodetic, // [N, 3]
+    bool camera_requires_grad,
+    bool origin_requires_grad
+)
+{
+    check_rpc_projection_bwd_inputs(means, covars, camera, origin, geodetic, v_means2d, v_covars2d, v_geodetic);
+    DEVICE_GUARD(geodetic);
+    at::Tensor v_means          = at::empty_like(means);
+    at::Tensor v_covars         = at::empty_like(covars);
+    const bool shared_gradient = camera_requires_grad || origin_requires_grad;
+    at::Tensor shared = shared_gradient ? at::zeros({93}, geodetic.options()) : at::empty({93}, geodetic.options());
+    launch_rpc_projection_bwd_kernel(
+        means,
+        covars,
+        camera,
+        origin,
+        geodetic,
+        v_means2d,
+        v_covars2d,
+        v_geodetic,
+        camera_requires_grad,
+        origin_requires_grad,
+        v_means,
+        v_covars,
+        shared
+    );
+    return {v_means, v_covars, shared.narrow(0, 0, 90), shared.narrow(0, 90, 3)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rpc_projection_bwd_privateuseone(
+    const at::Tensor &means,                    // [N, 3]
+    const at::Tensor &covars,                   // [N, 3, 3]
+    const at::Tensor &camera,                   // [90]
+    const at::Tensor &origin,                   // [3]
+    const at::Tensor &geodetic,                 // [N, 3]
+    const at::optional<at::Tensor> &v_means2d,  // [N, 2]
+    const at::optional<at::Tensor> &v_covars2d, // [N, 2, 2]
+    const at::optional<at::Tensor> &v_geodetic, // [N, 3]
+    bool camera_requires_grad,
+    bool origin_requires_grad
+)
+{
+    check_rpc_projection_bwd_inputs(means, covars, camera, origin, geodetic, v_means2d, v_covars2d, v_geodetic);
+    DEVICE_GUARD(geodetic);
+    at::Tensor v_means          = at::empty_like(means);
+    at::Tensor v_covars         = at::empty_like(covars);
+    const bool shared_gradient = camera_requires_grad || origin_requires_grad;
+    at::Tensor shared = shared_gradient ? at::zeros({93}, geodetic.options()) : at::empty({93}, geodetic.options());
+    launch_rpc_projection_bwd_kernels(
+        means,
+        covars,
+        camera,
+        origin,
+        geodetic,
+        v_means2d,
+        v_covars2d,
+        v_geodetic,
+        camera_requires_grad,
+        origin_requires_grad,
+        v_means,
+        v_covars,
+        shared
+    );
+    return {v_means, v_covars, shared.narrow(0, 0, 90), shared.narrow(0, 90, 3)};
+}
+
+#endif // GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+
 #if GSPLAT_BUILD_3DGS
 
 namespace
@@ -2191,6 +2381,11 @@ ProjectionUT3DGSFusedResult projection_ut_3dgs_fused(
 
 void register_projection_cuda_impl(torch::Library &m)
 {
+#if GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+    m.impl("rpc_projection", to_torch_op<&rpc_projection_fwd>);
+    m.impl("rpc_projection_bwd", to_torch_op<&rpc_projection_bwd>);
+#endif
+
 #if GSPLAT_BUILD_3DGS
     m.impl("projection_ewa_simple", to_torch_op<&projection_ewa_simple_fwd>);
     m.impl("projection_ewa_simple_bwd", to_torch_op<&projection_ewa_simple_bwd>);
@@ -2212,6 +2407,11 @@ void register_projection_cuda_impl(torch::Library &m)
 
 void register_projection_privateuseone_impl(torch::Library &m)
 {
+#if GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+    m.impl("rpc_projection", to_torch_op<&rpc_projection_fwd_privateuseone>);
+    m.impl("rpc_projection_bwd", to_torch_op<&rpc_projection_bwd_privateuseone>);
+#endif
+
 #if GSPLAT_BUILD_3DGS
     m.impl("projection_ewa_3dgs_fused", to_torch_op<&projection_ewa_3dgs_fused_fwd_privateuseone>);
     m.impl("projection_ewa_3dgs_fused_bwd", to_torch_op<&projection_ewa_3dgs_fused_bwd_privateuseone>);

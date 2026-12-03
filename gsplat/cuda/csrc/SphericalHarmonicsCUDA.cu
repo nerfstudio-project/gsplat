@@ -737,7 +737,7 @@ void launch_spherical_harmonics_fwd_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t gaussian_offset, gaussian_count;
-        std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+        std::tie(gaussian_offset, gaussian_count) = partition::range(N, device_id);
         int64_t n_elements                        = static_cast<int64_t>(B) * C * gaussian_count * D;
         unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
         if(blocks > 0)
@@ -1559,7 +1559,7 @@ void launch_spherical_harmonics_bwd_kernels(
         C10_CUDA_CHECK(cudaStreamWaitEvent(stream, events[device_id]));
 
         int64_t gaussian_offset, gaussian_count;
-        std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+        std::tie(gaussian_offset, gaussian_count) = partition::range(N, device_id);
 
         if(gaussian_count > 0)
         {
@@ -1657,7 +1657,7 @@ void launch_spherical_harmonics_bwd_kernels(
         C10_CUDA_CHECK(cudaEventDestroy(events[device_id]));
 
         int64_t gaussian_offset, gaussian_count;
-        std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+        std::tie(gaussian_offset, gaussian_count) = partition::range(N, device_id);
         int64_t n_elements                        = gaussian_count * static_cast<int64_t>(D);
         unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
         if(blocks > 0)

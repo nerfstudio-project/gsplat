@@ -129,7 +129,7 @@ def _isect_tiles_lidar(
     depths: Tensor,  # [..., N]
     *,
     sort: bool = True,
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Pytorch implementation of `gsplat.cuda._wrapper.isect_tiles_lidar()`.
 
     This function expects `means2d` and `radii` to be in angular pixel space
@@ -322,9 +322,6 @@ def _isect_tiles_lidar(
     # 6. Enumerate all gaussian x tile intersections.
     az_count = sum((e - s) for s, e in tile_ranges_az).to(torch.int32)
     el_count = tile_range_el[1] - tile_range_el[0]
-    tiles_per_gauss = el_count * az_count
-
-    assert len(tiles_per_gauss) == I * N
 
     image_n_bits = _bits_for_count(I)
     tile_n_bits = _bits_for_count(
@@ -385,10 +382,7 @@ def _isect_tiles_lidar(
         isect_ids, sort_indices = torch.sort(isect_ids)
         flatten_ids = flatten_ids[sort_indices]
 
-    tiles_per_gauss = tiles_per_gauss.reshape(image_dims + (N,))
-
-    assert tiles_per_gauss.dtype == torch.int32, tiles_per_gauss.dtype
     assert isect_ids.dtype == torch.int64, isect_ids.dtype
     assert flatten_ids.dtype == torch.int32, flatten_ids.dtype
 
-    return tiles_per_gauss, isect_ids, flatten_ids
+    return isect_ids, flatten_ids

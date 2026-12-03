@@ -34,6 +34,8 @@ from gsplat.cuda._lidar import (
     FOV as FOVBase,
 )
 
+from ._median_depth import _inverse_cov2d, _median_depth_tile_inputs
+
 ExternalDistortionModelMeta = Literal["bivariate-windshield"]
 CameraModel = Literal["pinhole", "ortho", "fisheye", "ftheta", "lidar"]
 
@@ -96,6 +98,22 @@ def _ensure_autograd_registrations() -> None:
     global _AUTOGRAD_REGISTRATIONS_DONE
     if _AUTOGRAD_REGISTRATIONS_DONE:
         return
+    from ._wrapping_loss import RegisterFusedWrappingLoss
+    from ._ray_sampling import RegisterSampleRays
+    from ._wrapping_images import (
+        RegisterRasterizeToPixels3DGSMedianDepth,
+        RegisterSurfaceNormals,
+    )
+    from ._shortest_axis import RegisterShortestAxisNormals
+    from ._rpc_projection import RegisterRPCProjection
+    from ._rpc_render_parameters import RegisterRPCRenderParameters
+
+    _register_autograd(RegisterFusedWrappingLoss)
+    _register_autograd(RegisterSampleRays)
+    _register_autograd(RegisterSurfaceNormals)
+    _register_autograd(RegisterShortestAxisNormals)
+    _register_autograd(RegisterRPCProjection)
+    _register_autograd(RegisterRPCRenderParameters)
     _register_autograd(RegisterSphericalHarmonics)
     _register_autograd(RegisterSphericalHarmonicsL0)
     _register_autograd(RegisterSphericalHarmonicsL1Plus)
@@ -106,6 +124,7 @@ def _ensure_autograd_registrations() -> None:
     _register_autograd(RegisterProjection2DGSFused)
     _register_autograd(RegisterProjection2DGSPacked)
     _register_autograd(RegisterRasterizeToPixels3DGS)
+    _register_autograd(RegisterRasterizeToPixels3DGSMedianDepth)
     _register_autograd(RegisterRasterizeToPixels2DGS)
     _register_autograd(RegisterRasterizeToPixelsSparse)
     _AUTOGRAD_REGISTRATIONS_DONE = True
@@ -1212,7 +1231,7 @@ def isect_tiles(
     opacities: Optional[
         Tensor
     ] = None,  # [..., N] or [nnz], enables AccuTile when provided
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Maps projected Gaussians to intersecting tiles.
 
     When `conics` and `opacities` are provided the kernel uses conservative ellipse intersection (AccuTile/SNUGBOX),
@@ -1237,8 +1256,6 @@ def isect_tiles(
     Returns:
         A tuple:
 
-        - **Tiles per Gaussian**. The number of tiles intersected by each Gaussian.
-          Int32 [..., N] if packed is False, Int32 [nnz] if packed is True.
         - **Intersection ids**. Each id is an 64-bit integer with the following
           information: image_id (Xc bits) | tile_id (Xt bits) | depth (32 bits).
           Xc and Xt are the maximum number of bits required to represent the image and
@@ -1248,7 +1265,7 @@ def isect_tiles(
     if packed:
         image_ids = image_ids.contiguous()
         gaussian_ids = gaussian_ids.contiguous()
-    tiles_per_gauss, isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile")(
+    isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile")(
         means2d.contiguous(),
         radii.contiguous(),
         depths.contiguous(),
@@ -1263,7 +1280,7 @@ def isect_tiles(
         sort,
         segmented,
     )
-    return tiles_per_gauss, isect_ids, flatten_ids
+    return isect_ids, flatten_ids
 
 
 @torch.no_grad()
@@ -1279,7 +1296,7 @@ def isect_tiles_lidar(
     n_images: Optional[int] = None,
     image_ids: Optional[Tensor] = None,
     gaussian_ids: Optional[Tensor] = None,
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Maps projected Gaussians to intersecting tiles.
 
     Args:
@@ -1296,8 +1313,6 @@ def isect_tiles_lidar(
     Returns:
         A tuple:
 
-        - **Tiles per Gaussian**. The number of tiles intersected by each Gaussian.
-          Int32 [..., N] if packed is False, Int32 [nnz] if packed is True.
         - **Intersection ids**. Each id is an 64-bit integer with the following
           information: image_id (Xc bits) | tile_id (Xt bits) | depth (32 bits).
           Xc and Xt are the maximum number of bits required to represent the image and
@@ -1307,9 +1322,7 @@ def isect_tiles_lidar(
     if packed:
         image_ids = image_ids.contiguous()
         gaussian_ids = gaussian_ids.contiguous()
-    tiles_per_gauss, isect_ids, flatten_ids = _make_lazy_cuda_func(
-        "intersect_tile_lidar"
-    )(
+    isect_ids, flatten_ids = _make_lazy_cuda_func("intersect_tile_lidar")(
         lidar.to_cpp(),
         means2d.contiguous(),
         radii.contiguous(),
@@ -1320,7 +1333,7 @@ def isect_tiles_lidar(
         sort,
         segmented,
     )
-    return tiles_per_gauss, isect_ids, flatten_ids
+    return isect_ids, flatten_ids
 
 
 @torch.no_grad()
@@ -3216,3 +3229,152 @@ def rasterize_to_indices_in_range_2dgs(
 # already load the C extension, so by here the op schemas exist; _register_autograd is a
 # no-op for any op whose schema is absent, and the whole pass is idempotent.
 _ensure_autograd_registrations()
+
+
+def rasterize_to_pixels_3dgs_median_depth(
+    means2d: Tensor,
+    covars2d: Tensor,
+    depths: Tensor,
+    colors: Tensor,
+    normals: Tensor,
+    axis_normals: Tensor,
+    opacities: Tensor,
+    image_width: int,
+    image_height: int,
+) -> tuple[Tensor, Tensor, dict[str, Tensor | int]]:
+    """Blend projected Gaussians with the median-depth CUDA op.
+
+    ``colors`` has 1 or 3 channels. ``normals`` and ``axis_normals`` are
+    ``[N, 3]``. Depth is the ray or camera depth used to sort and to form the
+    transmittance-0.5 median. The returned median depth sends its gradient
+    only to the selected Gaussian.
+    Depths must be non-negative unless culled by the opacity threshold.
+
+    Args:
+        means2d: Projected Gaussian centers. [N, 2].
+        covars2d: Projected Gaussian covariances. [N, 2, 2].
+        depths: Gaussian depths used for sorting and depth outputs. [N].
+        colors: Gaussian colors. [N, 1] or [N, 3].
+        normals: Oriented Gaussian normals. [N, 3].
+        axis_normals: Shortest-axis Gaussian normals. [N, 3].
+        opacities: Activated Gaussian opacities. [N].
+        image_width: Image width.
+        image_height: Image height.
+
+    Returns:
+        Render colors [image_height, image_width, C], render alphas
+        [image_height, image_width, 1], and an info dictionary. Info contains
+        depth and normal maps, Gaussian radii and projected inputs, named
+        intersection tensors, and image/tile dimensions.
+    """
+
+    if colors.shape[-1] not in (1, 3):
+        raise ValueError(
+            f"Median-depth colors must have 1 or 3 channels, got {colors.shape[-1]}"
+        )
+    _, tile_radii, radius = _median_depth_tile_inputs(means2d, covars2d, opacities)
+    conics = _inverse_cov2d(covars2d)
+    # The compositor samples integer pixel coordinates. AccuTile uses its
+    # actual centers, conics, and opacity cutoff to bound contributing tiles.
+    tile_width, tile_height = (image_width + 15) // 16, (image_height + 15) // 16
+    isect_ids, flatten_ids = isect_tiles(
+        means2d.detach().float()[None],
+        tile_radii[None],
+        depths.detach().float()[None],
+        16,
+        tile_width,
+        tile_height,
+        conics=conics.detach().float()[None],
+        opacities=opacities.detach().float()[None],
+    )
+    isect_offsets = (
+        isect_offset_encode(isect_ids, 1, tile_width, tile_height)
+        .flatten()
+        .to(torch.int32)
+    )
+    # Median-depth kernels consume int32 isect_offsets with a final end sentinel.
+    isect_offsets = torch.cat(
+        (isect_offsets, isect_offsets.new_full((1,), flatten_ids.numel()))
+    )
+    features = torch.cat(
+        (colors, depths[:, None], normals, axis_normals, depths[:, None].square()),
+        dim=-1,
+    )
+    packed = [
+        tensor.float().contiguous() for tensor in (means2d, conics, features, opacities)
+    ]
+    (
+        render_colors,
+        render_alphas,
+        depth,
+        mean_depth,
+        variance,
+        normal,
+        axis_normal,
+        _out,
+        _remaining,
+        last,
+        median_id,
+        contributors,
+    ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_median_depth")(
+        *packed, flatten_ids, isect_offsets, image_width, image_height
+    )
+    info = {
+        "depth": depth,
+        "mean_depth": mean_depth,
+        "depth_variance": variance,
+        "normal": normal,
+        "axis_normal": axis_normal,
+        "radii": radius,
+        "median_ids": median_id.view(image_height, image_width),
+        "last_ids": last.view(image_height, image_width),
+        "contributors": contributors.view(image_height, image_width),
+        "means2d": means2d,
+        "conics": packed[1],
+        "opacities": packed[3],
+        "flatten_ids": flatten_ids,
+        "isect_offsets": isect_offsets,
+        "image_width": image_width,
+        "image_height": image_height,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "tile_size": 16,
+    }
+    return render_colors, render_alphas, info
+
+
+@torch.no_grad()
+def accumulate_pixel_error_to_gaussians(
+    means2d: Tensor,
+    conics: Tensor,
+    opacities: Tensor,
+    pixel_error: Tensor,
+    image_width: int,
+    image_height: int,
+    isect_offsets: Tensor,
+    flatten_ids: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Accumulate weighted pixel errors and blending weights onto Gaussians.
+
+    This forward-only op ignores NaN pixels. The two outputs have shape ``[N]``.
+
+    Args:
+        means2d: Projected Gaussian centers. [N, 2].
+        conics: Upper triangle of the inverse projected covariances. [N, 3].
+        opacities: Activated Gaussian opacities. [N].
+        pixel_error: Per-pixel errors. [image_height, image_width] or flattened.
+        image_width: Image width.
+        image_height: Image height.
+        isect_offsets: Int32 tile offsets including the final end offset. [n_tiles + 1].
+        flatten_ids: Int32 Gaussian indices sorted by tile and depth. [n_isects].
+    """
+    return _make_lazy_cuda_func("accumulate_pixel_error_to_gaussians")(
+        means2d.float().contiguous(),
+        conics.float().contiguous(),
+        opacities.float().contiguous(),
+        flatten_ids.contiguous(),
+        isect_offsets.contiguous(),
+        pixel_error.reshape(-1).float().contiguous(),
+        image_width,
+        image_height,
+    )

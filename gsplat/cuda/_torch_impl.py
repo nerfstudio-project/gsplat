@@ -36,7 +36,13 @@ from ._math import (
     _quat_scale_to_covar_preci,
 )
 from ._wrapper import CameraModel, RollingShutterType
-from ._constants import MAX_ALPHA, MIN_COMPENSATION
+from ._constants import (
+    ALPHA_THRESHOLD,
+    MAX_ALPHA,
+    MIN_COMPENSATION,
+    TRANSMITTANCE_THRESHOLD,
+)
+from ._median_depth import _inverse_cov2d, _median_depth_tile_inputs
 
 
 def _bits_for_count(count: int) -> int:
@@ -361,7 +367,7 @@ def _isect_tiles(
     tile_width: int,
     tile_height: int,
     sort: bool = True,
-) -> Tuple[Tensor, Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor]:
     """Pytorch implementation of `gsplat.cuda._wrapper.isect_tiles()`.
 
     .. note::
@@ -444,11 +450,11 @@ def _isect_tiles(
     )
 
     if sort:
-        isect_ids, sort_indices = torch.sort(isect_ids)
+        # Match CUB's stable ordering for equal-depth intersections.
+        isect_ids, sort_indices = torch.sort(isect_ids, stable=True)
         flatten_ids = flatten_ids[sort_indices]
 
-    tiles_per_gauss = tiles_per_gauss.reshape(image_dims + (N,)).int()
-    return tiles_per_gauss, isect_ids, flatten_ids
+    return isect_ids, flatten_ids
 
 
 @torch.no_grad()
@@ -1065,3 +1071,418 @@ def _spherical_harmonics(
     bases = coeffs.new_zeros(dirs.shape[:-1] + (K,))
     bases[..., :num_bases] = _eval_sh_bases_fast(num_bases, dirs)
     return (bases[..., None] * coeffs).sum(dim=-2)
+
+
+def _rasterize_to_pixels_3dgs_median_depth_fwd_reference(
+    means: Tensor,
+    conic: Tensor,
+    features: Tensor,
+    opacity: Tensor,
+    ids: Tensor,
+    offsets: Tensor,
+    width: int,
+    height: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    channels = features.shape[1] - 8
+    feature_count = channels + 8
+    pixels = height * width
+    out = means.new_zeros(pixels, feature_count + 2)
+    out[:, -1] = float("nan")
+    remaining = means.new_ones(pixels)
+    last = torch.zeros(pixels, dtype=torch.int32, device=means.device)
+    median_id = torch.full((pixels,), -1, dtype=torch.int32, device=means.device)
+    contributors = torch.zeros(pixels, dtype=torch.int32, device=means.device)
+    tiles_x = (width + 15) // 16
+    ys, xs = torch.meshgrid(
+        torch.arange(height, device=means.device),
+        torch.arange(width, device=means.device),
+        indexing="ij",
+    )
+    pix_x = xs.reshape(-1).to(means.dtype)
+    pix_y = ys.reshape(-1).to(means.dtype)
+    tile_of_pixel = (ys // 16) * tiles_x + (xs // 16)
+    flat_tile = tile_of_pixel.reshape(-1)
+    ids_cpu = ids.detach().to(dtype=torch.int64).cpu().tolist()
+    offsets_cpu = offsets.detach().to(dtype=torch.int64).cpu().tolist()
+    for tile in range(tiles_x * ((height + 15) // 16)):
+        begin = offsets_cpu[tile]
+        stop = offsets_cpu[tile + 1]
+        sel = torch.where(flat_tile == tile)[0]
+        if sel.numel() == 0:
+            continue
+        if begin == stop:
+            last[sel] = begin
+            continue
+        x = pix_x[sel]
+        y = pix_y[sel]
+        transmittance = means.new_ones(sel.shape[0])
+        accumulated = means.new_zeros(sel.shape[0], feature_count)
+        alive = torch.ones(sel.shape[0], dtype=torch.bool, device=means.device)
+        med = torch.full((sel.shape[0],), -1, dtype=torch.int64, device=means.device)
+        median = means.new_full((sel.shape[0],), float("nan"))
+        end = torch.full((sel.shape[0],), begin, dtype=torch.int64, device=means.device)
+        count = torch.zeros(sel.shape[0], dtype=torch.int32, device=means.device)
+        for local, gaussian in enumerate(ids_cpu[begin:stop]):
+            index = begin + local
+            dx = x - means[gaussian, 0]
+            dy = y - means[gaussian, 1]
+            aa, bb, cc = conic[gaussian, 0], conic[gaussian, 1], conic[gaussian, 2]
+            power = -0.5 * (aa * dx * dx + 2 * bb * dx * dy + cc * dy * dy)
+            raw = opacity[gaussian] * torch.exp(power)
+            alpha = raw.clamp(max=MAX_ALPHA)
+            valid = alive & (power <= 0) & (alpha >= ALPHA_THRESHOLD)
+            next_t = transmittance * (1 - alpha)
+            take = valid & (next_t >= TRANSMITTANCE_THRESHOLD)
+            weight = transmittance * alpha
+            accumulated = (
+                accumulated
+                + take.to(means.dtype)[:, None] * weight[:, None] * features[gaussian]
+            )
+            cross = take & (med < 0) & (transmittance > 0.5) & (next_t <= 0.5)
+            median = torch.where(cross, features[gaussian, channels], median)
+            med = torch.where(cross, torch.full_like(med, gaussian), med)
+            end = torch.where(take, torch.full_like(end, index + 1), end)
+            count = count + take.to(count.dtype)
+            transmittance = torch.where(take, next_t, transmittance)
+            alive = alive & ~(valid & ~take)
+        out[sel, :feature_count] = accumulated
+        out[sel, feature_count] = 1 - transmittance
+        out[sel, feature_count + 1] = median
+        remaining[sel] = transmittance
+        last[sel] = end.to(torch.int32)
+        median_id[sel] = med.to(torch.int32)
+        contributors[sel] = count
+    return out, remaining, last, median_id, contributors
+
+
+def _rasterize_to_pixels_3dgs_median_depth_bwd_reference(
+    means: Tensor,
+    conic: Tensor,
+    features: Tensor,
+    opacity: Tensor,
+    ids: Tensor,
+    offsets: Tensor,
+    remaining: Tensor,
+    last: Tensor,
+    median_id: Tensor,
+    grad_out: Tensor,
+    width: int,
+    height: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    channels = features.shape[1] - 8
+    feature_count = channels + 8
+    grad_means = torch.zeros_like(means)
+    grad_conic = torch.zeros_like(conic)
+    grad_features = torch.zeros_like(features)
+    grad_opacity = torch.zeros_like(opacity)
+    grad_out = torch.nan_to_num(grad_out)
+    tiles_x = (width + 15) // 16
+    ys, xs = torch.meshgrid(
+        torch.arange(height, device=means.device),
+        torch.arange(width, device=means.device),
+        indexing="ij",
+    )
+    pix_x = xs.reshape(-1).to(means.dtype)
+    pix_y = ys.reshape(-1).to(means.dtype)
+    tile_of_pixel = ((ys // 16) * tiles_x + (xs // 16)).reshape(-1)
+    ids_cpu = ids.detach().to(dtype=torch.int64).cpu().tolist()
+    offsets_cpu = offsets.detach().to(dtype=torch.int64).cpu().tolist()
+    med = median_id.to(dtype=torch.int64)
+    valid_med = med >= 0
+    if bool(valid_med.any()):
+        extra = grad_features.new_zeros(int(valid_med.sum()), feature_count)
+        extra[:, channels] = grad_out[valid_med, feature_count + 1]
+        grad_features.index_add_(0, med[valid_med], extra)
+    for tile in range(tiles_x * ((height + 15) // 16)):
+        begin = offsets_cpu[tile]
+        stop = offsets_cpu[tile + 1]
+        sel = torch.where(tile_of_pixel == tile)[0]
+        if sel.numel() == 0 or begin == stop:
+            continue
+        x = pix_x[sel]
+        y = pix_y[sel]
+        pixel_last = last[sel].to(dtype=torch.int64)
+        transmittance = remaining[sel].clone()
+        suffix = means.new_zeros(sel.shape[0], feature_count)
+        suffix_alpha = means.new_zeros(sel.shape[0])
+        color_grad = grad_out[sel, :feature_count]
+        alpha_grad = grad_out[sel, feature_count]
+        for index in range(stop - 1, begin - 1, -1):
+            gaussian = ids_cpu[index]
+            active = pixel_last > index
+            if not bool(active.any()):
+                continue
+            dx = x - means[gaussian, 0]
+            dy = y - means[gaussian, 1]
+            aa, bb, cc = conic[gaussian, 0], conic[gaussian, 1], conic[gaussian, 2]
+            power = -0.5 * (aa * dx * dx + 2 * bb * dx * dy + cc * dy * dy)
+            raw = opacity[gaussian] * torch.exp(power)
+            alpha = raw.clamp(max=MAX_ALPHA)
+            take = active & (power <= 0) & (alpha >= ALPHA_THRESHOLD)
+            if not bool(take.any()):
+                continue
+            safe = torch.where(take, 1 - alpha, torch.ones_like(alpha))
+            updated = torch.where(take, transmittance / safe, transmittance)
+            inner = (color_grad * (features[gaussian] - suffix)).sum(dim=-1)
+            da = updated * (inner + alpha_grad * (1 - suffix_alpha))
+            feature_update = torch.where(
+                take[:, None], updated[:, None] * alpha[:, None] * color_grad, 0
+            )
+            grad_features[gaussian] = grad_features[gaussian] + feature_update.sum(
+                dim=0
+            )
+            below_cap = take & (raw < MAX_ALPHA)
+            if bool(below_cap.any()):
+                velocity = torch.where(below_cap, da * raw, torch.zeros_like(da))
+                grad_opacity[gaussian] = (
+                    grad_opacity[gaussian]
+                    + torch.where(
+                        below_cap, da * torch.exp(power), torch.zeros_like(da)
+                    ).sum()
+                )
+                grad_means[gaussian, 0] = (
+                    grad_means[gaussian, 0] + (velocity * (aa * dx + bb * dy)).sum()
+                )
+                grad_means[gaussian, 1] = (
+                    grad_means[gaussian, 1] + (velocity * (bb * dx + cc * dy)).sum()
+                )
+                grad_conic[gaussian, 0] = (
+                    grad_conic[gaussian, 0] + (-0.5 * velocity * dx * dx).sum()
+                )
+                grad_conic[gaussian, 1] = (
+                    grad_conic[gaussian, 1] + (-velocity * dx * dy).sum()
+                )
+                grad_conic[gaussian, 2] = (
+                    grad_conic[gaussian, 2] + (-0.5 * velocity * dy * dy).sum()
+                )
+            feature = features[gaussian]
+            suffix = torch.where(
+                take[:, None],
+                alpha[:, None] * feature + (1 - alpha)[:, None] * suffix,
+                suffix,
+            )
+            suffix_alpha = torch.where(
+                take, alpha + (1 - alpha) * suffix_alpha, suffix_alpha
+            )
+            transmittance = updated
+    return grad_means, grad_conic, grad_features, grad_opacity
+
+
+class _RasterizeToPixels3DGSMedianDepthReference(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, means, conic, features, opacity, ids, offsets, width, height):
+        (
+            out,
+            remaining,
+            last,
+            median_id,
+            contributors,
+        ) = _rasterize_to_pixels_3dgs_median_depth_fwd_reference(
+            means, conic, features, opacity, ids, offsets, int(width), int(height)
+        )
+        ctx.save_for_backward(
+            means, conic, features, opacity, ids, offsets, remaining, last, median_id
+        )
+        ctx.size = (int(width), int(height))
+        ctx.mark_non_differentiable(median_id, last, contributors)
+        return out, median_id, last, contributors
+
+    @staticmethod
+    def backward(ctx, grad_out, _median, _last, _contributors):
+        (
+            means,
+            conic,
+            features,
+            opacity,
+            ids,
+            offsets,
+            remaining,
+            last,
+            median_id,
+        ) = ctx.saved_tensors
+        width, height = ctx.size
+        grad_out = torch.nan_to_num(grad_out.contiguous())
+        grads = _rasterize_to_pixels_3dgs_median_depth_bwd_reference(
+            means,
+            conic,
+            features,
+            opacity,
+            ids,
+            offsets,
+            remaining,
+            last,
+            median_id,
+            grad_out,
+            width,
+            height,
+        )
+        return (*grads, None, None, None, None)
+
+
+def _rasterize_to_pixels_3dgs_median_depth(
+    means2d: Tensor,
+    covars2d: Tensor,
+    depths: Tensor,
+    colors: Tensor,
+    normals: Tensor,
+    axis_normals: Tensor,
+    opacities: Tensor,
+    image_width: int,
+    image_height: int,
+) -> tuple[Tensor, Tensor, dict[str, Tensor | int]]:
+    """Torch reference for median-depth rasterization.
+
+    ``colors`` has 1 or 3 channels. ``normals`` and ``axis_normals`` are
+    ``[N, 3]``. Depth is the ray or camera depth used to sort and to form the
+    transmittance-0.5 median. The returned median depth sends its gradient
+    only to the selected Gaussian.
+    Depths must be non-negative unless culled by the opacity threshold.
+
+    Deliberately bin every non-culled Gaussian to
+    every tile. This slow oracle checks ellipse culling independently of the
+    CUDA intersection algorithm; the compositor applies the alpha cutoff.
+    """
+
+    if colors.shape[-1] not in (1, 3):
+        raise ValueError(
+            f"Median-depth colors must have 1 or 3 channels, got {colors.shape[-1]}"
+        )
+    tile_means, tile_radii, radius = _median_depth_tile_inputs(
+        means2d, covars2d, opacities
+    )
+    tile_means = torch.zeros_like(tile_means)
+    extent = tile_radii.new_tensor([image_width, image_height])
+    tile_radii = torch.where((tile_radii > 0).all(-1, keepdim=True), extent, 0)
+    tile_width, tile_height = (image_width + 15) // 16, (image_height + 15) // 16
+    isect_ids, flatten_ids = _isect_tiles(
+        tile_means[None],
+        tile_radii[None],
+        depths.detach().float()[None],
+        16,
+        tile_width,
+        tile_height,
+    )
+    isect_offsets = (
+        _isect_offset_encode(isect_ids, 1, tile_width, tile_height)
+        .flatten()
+        .to(torch.int32)
+    )
+    # Median-depth kernels consume int32 isect_offsets with a final end sentinel.
+    isect_offsets = torch.cat(
+        (isect_offsets, isect_offsets.new_full((1,), flatten_ids.numel()))
+    )
+    features = torch.cat(
+        (colors, depths[:, None], normals, axis_normals, depths[:, None].square()),
+        dim=-1,
+    )
+    conics = _inverse_cov2d(covars2d)
+    packed = [
+        tensor.float().contiguous() for tensor in (means2d, conics, features, opacities)
+    ]
+    (
+        out,
+        median_id,
+        last,
+        contributors,
+    ) = _RasterizeToPixels3DGSMedianDepthReference.apply(
+        *packed, flatten_ids, isect_offsets, image_width, image_height
+    )
+    channels = colors.shape[-1]
+    alpha = out[:, channels + 8].view(image_height, image_width)
+    blended_depth = out[:, channels].view(image_height, image_width)
+    second = out[:, channels + 7].view(image_height, image_width)
+    safe = alpha.clamp(min=1e-8)
+    mean_depth = torch.where(
+        alpha > 1e-8, blended_depth / safe, torch.full_like(alpha, float("nan"))
+    )
+    variance = (second / safe - (blended_depth / safe).square()).clamp(min=0)
+    variance = torch.where(alpha > 1e-8, variance, torch.zeros_like(variance))
+    render_colors = out[:, :channels].view(image_height, image_width, channels)
+    render_alphas = alpha[..., None]
+    info = {
+        "depth": out[:, channels + 9].view(image_height, image_width),
+        "mean_depth": mean_depth,
+        "depth_variance": variance,
+        "normal": out[:, channels + 1 : channels + 4].view(
+            image_height, image_width, 3
+        ),
+        "axis_normal": out[:, channels + 4 : channels + 7].view(
+            image_height, image_width, 3
+        ),
+        "radii": radius,
+        "median_ids": median_id.view(image_height, image_width),
+        "last_ids": last.view(image_height, image_width),
+        "contributors": contributors.view(image_height, image_width),
+        "means2d": means2d,
+        "conics": packed[1],
+        "opacities": packed[3],
+        "flatten_ids": flatten_ids,
+        "isect_offsets": isect_offsets,
+        "image_width": image_width,
+        "image_height": image_height,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "tile_size": 16,
+    }
+    return render_colors, render_alphas, info
+
+
+@torch.no_grad()
+def _accumulate_pixel_error_to_gaussians(
+    means2d: Tensor,
+    conics: Tensor,
+    opacities: Tensor,
+    pixel_error: Tensor,
+    image_width: int,
+    image_height: int,
+    isect_offsets: Tensor,
+    flatten_ids: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Torch reference for the forward-only pixel-error accumulation op."""
+    means2d = means2d.float().contiguous()
+    conics = conics.float().contiguous()
+    opacities = opacities.float().contiguous()
+    flat = pixel_error.reshape(-1).float().contiguous()
+    err = means2d.new_zeros(means2d.shape[0])
+    weight = means2d.new_zeros(means2d.shape[0])
+    ids_cpu = flatten_ids.detach().to(dtype=torch.int64).cpu().tolist()
+    offsets_cpu = isect_offsets.detach().to(dtype=torch.int64).cpu().tolist()
+    tiles_x = (image_width + 15) // 16
+    ys, xs = torch.meshgrid(
+        torch.arange(image_height, device=means2d.device),
+        torch.arange(image_width, device=means2d.device),
+        indexing="ij",
+    )
+    tile_of_pixel = ((ys // 16) * tiles_x + (xs // 16)).reshape(-1)
+    pix_x = xs.reshape(-1).to(means2d.dtype)
+    pix_y = ys.reshape(-1).to(means2d.dtype)
+    for tile, (begin, stop) in enumerate(zip(offsets_cpu, offsets_cpu[1:])):
+        sel = torch.where(tile_of_pixel == tile)[0]
+        if sel.numel() == 0 or begin == stop:
+            continue
+        error = flat[sel]
+        # CUDA skips NaNs; infinite errors still carry blending weight.
+        scored = ~torch.isnan(error)
+        transmittance = means2d.new_ones(sel.shape[0])
+        alive = scored.clone()
+        x = pix_x[sel]
+        y = pix_y[sel]
+        for gaussian in ids_cpu[begin:stop]:
+            dx = x - means2d[gaussian, 0]
+            dy = y - means2d[gaussian, 1]
+            aa, bb, cc = conics[gaussian, 0], conics[gaussian, 1], conics[gaussian, 2]
+            power = -0.5 * (aa * dx * dx + 2 * bb * dx * dy + cc * dy * dy)
+            alpha = (opacities[gaussian] * torch.exp(power)).clamp(max=MAX_ALPHA)
+            valid = alive & (power <= 0) & (alpha >= ALPHA_THRESHOLD)
+            next_t = transmittance * (1 - alpha)
+            take = valid & (next_t >= TRANSMITTANCE_THRESHOLD)
+            w = transmittance * alpha
+            err[gaussian] = (
+                err[gaussian] + torch.where(take, w * error, torch.zeros_like(w)).sum()
+            )
+            weight[gaussian] = (
+                weight[gaussian] + torch.where(take, w, torch.zeros_like(w)).sum()
+            )
+            transmittance = torch.where(take, next_t, transmittance)
+            alive = alive & ~(valid & ~take)
+    return err, weight

@@ -329,7 +329,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t gaussian_offset, gaussian_count;
-        std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+        std::tie(gaussian_offset, gaussian_count) = partition::range(N, device_id);
         int64_t n_elements                        = static_cast<int64_t>(B) * C * gaussian_count;
         unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
         if(blocks > 0)
@@ -770,7 +770,7 @@ void launch_projection_ewa_3dgs_fused_bwd_kernels(
         auto stream = c10::cuda::getCurrentCUDAStream(device_id);
 
         int64_t gaussian_offset, gaussian_count;
-        std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+        std::tie(gaussian_offset, gaussian_count) = partition::range(N, device_id);
         int64_t n_elements                        = static_cast<int64_t>(B) * C * gaussian_count;
         unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
         if(blocks > 0)

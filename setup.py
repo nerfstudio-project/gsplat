@@ -165,6 +165,20 @@ def get_extras_require() -> dict:
             "tyro",
             "imageio>=2.37.2",
         ],
+        # Satellite trainer only. RPC math and the wrapping compositor are in
+        # the core install. This extra covers image reading, the CLI, DSM
+        # rasters, and the imports pulled in by examples/utils.py. Install with
+        # `pip install --no-build-isolation -e '.[satellite]'`.
+        "satellite": [
+            "Pillow",
+            "imageio>=2.37.2",
+            "tyro>=0.8.8,!=1.0.9,!=1.0.10",
+            "scikit-learn",
+            "matplotlib",
+            "rasterio",
+            "pyproj",
+            "opencv-python-headless",
+        ],
         # dev dependencies. Install them by `pip install gsplat[dev]`
         "dev": [
             "black[jupyter]==22.3.0",
