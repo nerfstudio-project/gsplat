@@ -292,13 +292,19 @@ def _fully_fused_projection(
     ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
 
     means_c, covars_c = _world_to_cam(means, covars, viewmats)
+    depths = means_c[..., 2]  # [..., C, N]
+    valid = (depths > near_plane) & (depths < far_plane)
 
     if camera_model == "ortho":
         means2d, covars2d = _ortho_proj(means_c, covars_c, Ks, width, height)
     elif camera_model == "fisheye":
         means2d, covars2d = _fisheye_proj(means_c, covars_c, Ks, width, height)
     elif camera_model == "pinhole":
-        means2d, covars2d = _persp_proj(means_c, covars_c, Ks, width, height)
+        # Cull in camera space before division by z: masking projected outputs
+        # afterwards still lets 0 * NaN poison the backward pass at z == 0.
+        safe_means_c = torch.where(valid[..., None], means_c, means_c.new_tensor([0., 0., 1.]))
+        safe_covars_c = torch.where(valid[..., None, None], covars_c, 0.)
+        means2d, covars2d = _persp_proj(safe_means_c, safe_covars_c, Ks, width, height)
     else:
         assert_never(camera_model)
 
@@ -330,14 +336,11 @@ def _fully_fused_projection(
         dim=-1,
     )  # [..., C, N, 3]
 
-    depths = means_c[..., 2]  # [..., C, N]
-
     radius_x = torch.ceil(3.33 * torch.sqrt(covars2d[..., 0, 0]))
     radius_y = torch.ceil(3.33 * torch.sqrt(covars2d[..., 1, 1]))
 
     radius = torch.stack([radius_x, radius_y], dim=-1)  # [..., C, N, 2]
 
-    valid = (depths > near_plane) & (depths < far_plane)
     radius[~valid] = 0.0
 
     inside = (

@@ -524,9 +524,12 @@ def rasterization(
 
     """
     # Route by the input device, never by global accelerator availability.
-    tensor_inputs = (quats, scales, opacities, colors, viewmats, Ks, backgrounds,
+    tensor_inputs = (opacities, colors, viewmats, Ks, backgrounds,
                      covars, rays, radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                      viewmats_rs, extra_signals)
+    # Covariances replace quats/scales; ignored placeholders need not share a device.
+    if covars is None:
+        tensor_inputs += (quats, scales)
     if any(t is not None and t.device != means.device for t in tensor_inputs):
         raise ValueError("rasterization tensors must be on the same device")
     if means.device.type == "xpu":
