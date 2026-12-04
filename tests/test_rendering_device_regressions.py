@@ -52,14 +52,13 @@ def test_xpu_culled_projection_has_zero_finite_gradients(monkeypatch, packed, cu
         torch.testing.assert_close(actual.grad[:1], expected.grad)
 
 
+@pytest.mark.skipif(
+    not torch.backends.cuda.is_built(),
+    reason="CUDA FakeTensor advanced indexing requires a CUDA-enabled PyTorch build (no GPU needed)",
+)
 def test_cuda_covars_ignore_cpu_quat_scale_placeholders(monkeypatch):
     from torch._subclasses.fake_tensor import FakeTensorMode
-    from torch._subclasses import fake_tensor
     from gsplat import rendering
-
-    # This test never executes CUDA; avoid FakeTensor's eager device-context
-    # initialization, which fails on XPU-only and CPU-only PyTorch builds.
-    monkeypatch.setattr(fake_tensor, 'init_gpu_context', lambda device: None)
 
     class ReachedNative(Exception):
         pass
