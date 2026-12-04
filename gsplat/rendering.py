@@ -523,6 +523,17 @@ def rasterization(
         'flatten_ids', 'isect_offsets', 'width', 'height', 'tile_size'])
 
     """
+    # Route by the input device, never by global accelerator availability.
+    tensor_inputs = (quats, scales, opacities, colors, viewmats, Ks, backgrounds,
+                     covars, rays, radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                     viewmats_rs, extra_signals)
+    if any(t is not None and t.device != means.device for t in tensor_inputs):
+        raise ValueError("rasterization tensors must be on the same device")
+    if means.device.type == "xpu":
+        from .xpu.rendering import rasterization as rasterization_xpu
+
+        return rasterization_xpu(**locals())
+
     has_color = render_mode_has_color(render_mode)
 
     external_distortion_coeffs = cast(
@@ -1481,6 +1492,9 @@ def rasterization_2dgs(
         'gradient_2dgs'])
 
     """
+
+    if means.device.type == "xpu":
+        raise NotImplementedError("XPU does not support 2DGS")
 
     (
         render_colors,
