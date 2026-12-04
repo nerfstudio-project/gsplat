@@ -204,10 +204,28 @@ class FThetaPolynomialType(IntEnum):
     ANGLE_TO_PIXELDIST = 1
 
 
-UnscentedTransformParameters = _make_lazy_cuda_cls("UnscentedTransformParameters")
-FThetaCameraDistortionParameters = _make_lazy_cuda_cls(
-    "FThetaCameraDistortionParameters"
-)
+class _LazyCudaClass(type):
+    """Forward class operations without loading CUDA during package import."""
+
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
+        return _make_lazy_cuda_cls(cls.__name__)(*args, **kwargs)
+
+    def __getattr__(cls, name: str) -> Any:
+        return getattr(_make_lazy_cuda_cls(cls.__name__), name)
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+        return isinstance(instance, _make_lazy_cuda_cls(cls.__name__))
+
+    def __subclasscheck__(cls, subclass: type) -> bool:
+        return issubclass(subclass, _make_lazy_cuda_cls(cls.__name__))
+
+
+class UnscentedTransformParameters(metaclass=_LazyCudaClass):
+    """Lazy proxy for the CUDA custom class."""
+
+
+class FThetaCameraDistortionParameters(metaclass=_LazyCudaClass):
+    """Lazy proxy for the CUDA custom class."""
 
 
 class ExternalDistortionModelParameters(ABC):

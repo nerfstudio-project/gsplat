@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+// Standard 3DGS RGB compositing on the current PyTorch XPU stream.
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/xpu/XPUStream.h>
+
+using torch::Tensor;
+class RasterizeForwardKernel;
+class RasterizeBackwardKernel;
+constexpr int TILE = 16;
+constexpr int BLOCK = TILE * TILE;
+constexpr int ATTRS = 9; // mean(2), conic(3), opacity(1), RGB(3)
+
+static void check(const Tensor& t, const Tensor& ref, at::ScalarType dtype) {
+    TORCH_CHECK(t.device().type() == c10::DeviceType::XPU && t.device() == ref.device(),
+                "all native rasterizer tensors must be on the same XPU device");
+    TORCH_CHECK(t.scalar_type() == dtype && t.is_contiguous(),
+                "native rasterizer expects contiguous tensors of the specified dtype");
+}
+static void validate(const Tensor& m, const Tensor& c, const Tensor& o,
+                     const Tensor& rgb, const Tensor& bg, const Tensor& offsets,
+                     const Tensor& ids, int64_t w, int64_t h) {
+    for (const auto& t : {m, c, o, rgb, bg}) check(t, m, at::kFloat);
+    check(offsets, m, at::kLong); check(ids, m, at::kLong);
+    TORCH_CHECK(w > 0 && h > 0 && bg.dim() == 2 && bg.size(1) == 3,
+                "invalid output dimensions/backgrounds");
+    auto n = m.numel() / 2;
+    TORCH_CHECK(m.size(-1) == 2 && c.numel() == n * 3 && o.numel() == n &&
+                rgb.numel() == n * 3, "invalid projected Gaussian shapes");
+    auto tiles = ((w + TILE - 1) / TILE) * ((h + TILE - 1) / TILE);
+    TORCH_CHECK(offsets.numel() == bg.size(0) * tiles + 1 && ids.dim() == 1,
+                "invalid tile scheduling shapes");
+}
+
+std::vector<Tensor> forward(Tensor m, Tensor c, Tensor o, Tensor rgb, Tensor bg,
+                           Tensor offsets, Tensor ids, int64_t w, int64_t h) {
+    validate(m, c, o, rgb, bg, offsets, ids, w, h);
+    c10::OptionalDeviceGuard guard(m.device());
+    const int64_t cameras = bg.size(0), tw = (w + TILE - 1) / TILE;
+    const int64_t th = (h + TILE - 1) / TILE, tiles = tw * th;
+    auto image = torch::empty({cameras, h, w, 3}, m.options());
+    auto alpha = torch::empty({cameras, h, w, 1}, m.options());
+    auto trans = torch::empty({cameras, h, w}, m.options());
+    auto last = torch::empty({cameras, h, w}, offsets.options());
+    const float *mp = m.data_ptr<float>(), *cp = c.data_ptr<float>();
+    const float *op = o.data_ptr<float>(), *rp = rgb.data_ptr<float>(), *bp = bg.data_ptr<float>();
+    const int64_t *off = offsets.data_ptr<int64_t>(), *ip = ids.data_ptr<int64_t>();
+    float *out = image.data_ptr<float>(), *ap = alpha.data_ptr<float>(), *tp = trans.data_ptr<float>();
+    int64_t *lp = last.data_ptr<int64_t>();
+    auto& queue = c10::xpu::getCurrentXPUStream(m.get_device()).queue();
+    queue.submit([&](sycl::handler& handler) {
+        sycl::local_accessor<float, 1> shared(sycl::range<1>(BLOCK * ATTRS), handler);
+        handler.parallel_for<RasterizeForwardKernel>(sycl::nd_range<1>(cameras * tiles * BLOCK, BLOCK),
+                             [=](sycl::nd_item<1> it) {
+            const int lane = it.get_local_linear_id();
+            const int64_t tile = it.get_group_linear_id(), cam = tile / tiles;
+            const int64_t x = (tile % tw) * TILE + lane % TILE;
+            const int64_t y = ((tile % tiles) / tw) * TILE + lane / TILE;
+            const bool valid = x < w && y < h;
+            const int64_t pixel = (cam * h + y) * w + x;
+            bool done = !valid;
+            float T = 1.0f, color[3] = {0, 0, 0};
+            int64_t last_hit = -1;
+            const int64_t begin = off[tile], end = off[tile + 1];
+            for (int64_t start = begin; start < end; start += BLOCK) {
+                if (sycl::all_of_group(it.get_group(), done)) break;
+                const int count = static_cast<int>(sycl::min(int64_t(BLOCK), end - start));
+                if (lane < count) {
+                    const int64_t id = ip[start + lane];
+                    shared[lane * ATTRS] = mp[id * 2];
+                    shared[lane * ATTRS + 1] = mp[id * 2 + 1];
+                    for (int k = 0; k < 3; ++k) shared[lane * ATTRS + 2 + k] = cp[id * 3 + k];
+                    shared[lane * ATTRS + 5] = op[id];
+                    for (int k = 0; k < 3; ++k) shared[lane * ATTRS + 6 + k] = rp[id * 3 + k];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int j = 0; j < count && !done; ++j) {
+                    const int b = j * ATTRS;
+                    const float dx = float(x) + .5f - shared[b], dy = float(y) + .5f - shared[b + 1];
+                    const float sigma = .5f * (shared[b + 2] * dx * dx + shared[b + 4] * dy * dy)
+                                        + shared[b + 3] * dx * dy;
+                    const float a = sycl::min(.99f, shared[b + 5] * sycl::exp(-sigma));
+                    if (sigma < 0 || a < 1.0f / 255.0f) continue;
+                    const float next = T * (1.0f - a);
+                    if (next <= 1e-4f) { done = true; break; }
+                    for (int k = 0; k < 3; ++k) color[k] += T * a * shared[b + 6 + k];
+                    T = next;
+                    last_hit = start + j;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            if (valid) {
+                for (int k = 0; k < 3; ++k) out[pixel * 3 + k] = color[k] + T * bp[cam * 3 + k];
+                ap[pixel] = 1.0f - T; tp[pixel] = T; lp[pixel] = last_hit;
+            }
+        });
+    });
+    return {image, alpha, trans, last};
+}
+
+static inline void add(float* ptr, float value) {
+    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                     sycl::access::address_space::global_space>(*ptr).fetch_add(value);
+}
+
+std::vector<Tensor> backward(Tensor m, Tensor c, Tensor o, Tensor rgb, Tensor bg,
+                            Tensor offsets, Tensor ids, Tensor trans, Tensor last,
+                            Tensor grad_image, Tensor grad_alpha, int64_t w, int64_t h) {
+    validate(m, c, o, rgb, bg, offsets, ids, w, h);
+    for (const auto& t : {trans, grad_image, grad_alpha}) check(t, m, at::kFloat);
+    check(last, m, at::kLong);
+    const int64_t cameras = bg.size(0), tw = (w + TILE - 1) / TILE;
+    const int64_t th = (h + TILE - 1) / TILE, tiles = tw * th;
+    TORCH_CHECK(trans.numel() == cameras * h * w && last.numel() == trans.numel() &&
+                grad_image.numel() == trans.numel() * 3 && grad_alpha.numel() == trans.numel(),
+                "invalid backward image shapes");
+    c10::OptionalDeviceGuard guard(m.device());
+    auto gm = torch::zeros_like(m), gc = torch::zeros_like(c);
+    auto go = torch::zeros_like(o), gr = torch::zeros_like(rgb);
+    const float *mp = m.data_ptr<float>(), *cp = c.data_ptr<float>(), *op = o.data_ptr<float>();
+    const float *rp = rgb.data_ptr<float>(), *bp = bg.data_ptr<float>(), *tp = trans.data_ptr<float>();
+    const float *gip = grad_image.data_ptr<float>(), *gap = grad_alpha.data_ptr<float>();
+    const int64_t *off = offsets.data_ptr<int64_t>(), *ip = ids.data_ptr<int64_t>(), *lp = last.data_ptr<int64_t>();
+    float *gmp = gm.data_ptr<float>(), *gcp = gc.data_ptr<float>();
+    float *gop = go.data_ptr<float>(), *grp = gr.data_ptr<float>();
+    auto& queue = c10::xpu::getCurrentXPUStream(m.get_device()).queue();
+    queue.submit([&](sycl::handler& handler) {
+        sycl::local_accessor<float, 1> shared(sycl::range<1>(BLOCK * ATTRS), handler);
+        sycl::local_accessor<int64_t, 1> shared_ids(sycl::range<1>(BLOCK), handler);
+        handler.parallel_for<RasterizeBackwardKernel>(sycl::nd_range<1>(cameras * tiles * BLOCK, BLOCK),
+                             [=](sycl::nd_item<1> it) {
+            const int lane = it.get_local_linear_id();
+            const int64_t tile = it.get_group_linear_id(), cam = tile / tiles;
+            const int64_t x = (tile % tw) * TILE + lane % TILE;
+            const int64_t y = ((tile % tiles) / tw) * TILE + lane / TILE;
+            const bool valid = x < w && y < h;
+            const int64_t pixel = (cam * h + y) * w + x;
+            const int64_t last_hit = valid ? lp[pixel] : -1;
+            const float final_T = valid ? tp[pixel] : 1.f;
+            float T = final_T;
+            float tail[3], gi[3];
+            for (int k = 0; k < 3; ++k) {
+                tail[k] = bp[cam * 3 + k];
+                gi[k] = valid ? gip[pixel * 3 + k] : 0.f;
+            }
+            const float ga = valid ? gap[pixel] : 0.f;
+            const int64_t begin = off[tile], end = off[tile + 1];
+            for (int64_t stop = end; stop > begin; stop -= BLOCK) {
+                const int64_t start = sycl::max(begin, stop - BLOCK);
+                const int count = static_cast<int>(stop - start);
+                if (lane < count) {
+                    const int64_t id = ip[start + lane];
+                    shared_ids[lane] = id;
+                    shared[lane * ATTRS] = mp[id * 2];
+                    shared[lane * ATTRS + 1] = mp[id * 2 + 1];
+                    for (int k = 0; k < 3; ++k) shared[lane * ATTRS + 2 + k] = cp[id * 3 + k];
+                    shared[lane * ATTRS + 5] = op[id];
+                    for (int k = 0; k < 3; ++k) shared[lane * ATTRS + 6 + k] = rp[id * 3 + k];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int j = count - 1; j >= 0; --j) {
+                    const int b = j * ATTRS;
+                    float g[ATTRS] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    if (valid && start + j <= last_hit) {
+                        const float dx = float(x) + .5f - shared[b], dy = float(y) + .5f - shared[b + 1];
+                        const float sigma = .5f * (shared[b + 2] * dx * dx + shared[b + 4] * dy * dy)
+                                            + shared[b + 3] * dx * dy;
+                        const float e = sycl::exp(-sigma), raw = shared[b + 5] * e;
+                        const float a = sycl::min(.99f, raw);
+                        if (sigma >= 0 && a >= 1.f / 255.f) {
+                            T /= 1.f - a;
+                            float da = ga * final_T / (1.f - a);
+                            for (int k = 0; k < 3; ++k) {
+                                da += T * gi[k] * (shared[b + 6 + k] - tail[k]);
+                                g[6 + k] = T * a * gi[k];
+                                tail[k] = a * shared[b + 6 + k] + (1.f - a) * tail[k];
+                            }
+                            if (raw < .99f) {
+                                const float ds = -a * da;
+                                g[0] = -ds * (shared[b + 2] * dx + shared[b + 3] * dy);
+                                g[1] = -ds * (shared[b + 4] * dy + shared[b + 3] * dx);
+                                g[2] = .5f * ds * dx * dx; g[3] = ds * dx * dy; g[4] = .5f * ds * dy * dy;
+                                g[5] = e * da;
+                            }
+                        }
+                    }
+                    // All subgroup lanes see the same Gaussian id. Reduce before
+                    // atomics to avoid one global atomic per pixel/attribute.
+                    const auto sg = it.get_sub_group();
+                    const int64_t id = shared_ids[j];
+                    for (int k = 0; k < ATTRS; ++k) {
+                        const float value = sycl::reduce_over_group(sg, g[k], sycl::plus<float>());
+                        if (sg.leader() && value != 0.f) {
+                            if (k < 2) add(gmp + id * 2 + k, value);
+                            else if (k < 5) add(gcp + id * 3 + k - 2, value);
+                            else if (k == 5) add(gop + id, value);
+                            else add(grp + id * 3 + k - 6, value);
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+        });
+    });
+    return {gm, gc, go, gr};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("forward", &forward);
+    module.def("backward", &backward);
+}
