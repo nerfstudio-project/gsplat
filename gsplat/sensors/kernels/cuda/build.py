@@ -82,6 +82,7 @@ def get_build_parameters() -> SimpleNamespace:
 
     if sys.platform == "win32":
         extra_cflags += ["/std:c++20", "/Zc:preprocessor", "-DWIN32_LEAN_AND_MEAN"]
+        extra_cflags += ["-D__restrict__=__restrict"]  # headers use the GCC spelling
         extra_cuda_cflags += [
             "-std=c++20",
             "-allow-unsupported-compiler",
@@ -95,9 +96,8 @@ def get_build_parameters() -> SimpleNamespace:
     extra_cflags += ["-g", "-O0"] if DEBUG else ["-O3", "-DNDEBUG"]
     extra_cuda_cflags += ["-use_fast_math"] if FAST_MATH else []
     extra_cuda_cflags += ["-lineinfo"] if DEBUG else []
-    extra_cflags += ["-Wno-attributes"]
     if os.name != "nt":
-        extra_cflags += ["-Wno-sign-compare"]
+        extra_cflags += ["-Wno-attributes", "-Wno-sign-compare"]
 
     if torch.version.hip:
         extra_cflags += ["-DUSE_ROCM", "-U__HIP_NO_HALF_CONVERSIONS__"]
