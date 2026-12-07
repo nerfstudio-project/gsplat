@@ -224,7 +224,8 @@ SphericalHarmonicsFwdResult spherical_harmonics_fwd(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs
+    const at::optional<at::Tensor> &viewmats_rs,
+    [[maybe_unused]] bool deterministic
 )
 {
     DEVICE_GUARD(means);
@@ -287,7 +288,8 @@ SphericalHarmonicsFwdResult spherical_harmonics_l1_plus_fwd(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs
+    const at::optional<at::Tensor> &viewmats_rs,
+    [[maybe_unused]] bool deterministic
 )
 {
     DEVICE_GUARD(means);
@@ -323,9 +325,11 @@ SphericalHarmonicsFwdResult spherical_harmonics_fwd_privateuseone(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs
+    const at::optional<at::Tensor> &viewmats_rs,
+    bool deterministic
 )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     DEVICE_GUARD(means);
     check_spherical_harmonics_inputs(
         degrees_to_use, means, viewmats, coeffs, masks, batch_ids, camera_ids, gaussian_ids, viewmats_rs
@@ -355,9 +359,11 @@ SphericalHarmonicsFwdResult spherical_harmonics_l1_plus_fwd_privateuseone(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs
+    const at::optional<at::Tensor> &viewmats_rs,
+    bool deterministic
 )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     DEVICE_GUARD(means);
     check_spherical_harmonics_l1_plus_inputs(
         degrees_to_use, means, viewmats, shN, masks, batch_ids, camera_ids, gaussian_ids, viewmats_rs
@@ -394,7 +400,8 @@ SphericalHarmonicsBwdResult spherical_harmonics_bwd(
     const SphericalHarmonicsGrad &grad,
     bool compute_v_means,
     bool compute_v_viewmats,
-    bool compute_v_viewmats_rs
+    bool compute_v_viewmats_rs,
+    bool deterministic
 )
 {
     DEVICE_GUARD(means);
@@ -448,7 +455,8 @@ SphericalHarmonicsBwdResult spherical_harmonics_bwd(
         v_coeffs,
         as_optional_tensor(v_means),
         as_optional_tensor(v_viewmats),
-        as_optional_tensor(v_viewmats_rs)
+        as_optional_tensor(v_viewmats_rs),
+        deterministic
     );
 
     return SphericalHarmonicsBwdResult{
@@ -472,7 +480,8 @@ SphericalHarmonicsBwdResult spherical_harmonics_l1_plus_bwd(
     const SphericalHarmonicsGrad &grad,
     bool compute_v_means,
     bool compute_v_viewmats,
-    bool compute_v_viewmats_rs
+    bool compute_v_viewmats_rs,
+    bool deterministic
 )
 {
     DEVICE_GUARD(means);
@@ -524,7 +533,8 @@ SphericalHarmonicsBwdResult spherical_harmonics_l1_plus_bwd(
         v_shN,
         as_optional_tensor(v_means),
         as_optional_tensor(v_viewmats),
-        as_optional_tensor(v_viewmats_rs)
+        as_optional_tensor(v_viewmats_rs),
+        deterministic
     );
 
     return SphericalHarmonicsBwdResult{
@@ -547,7 +557,8 @@ at::Tensor spherical_harmonics(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs
+    const at::optional<at::Tensor> &viewmats_rs,
+    bool deterministic
 )
 {
     return call_torch_op<&spherical_harmonics_fwd>(
@@ -560,7 +571,8 @@ at::Tensor spherical_harmonics(
                batch_ids,
                camera_ids,
                gaussian_ids,
-               viewmats_rs
+               viewmats_rs,
+               deterministic
     )
         .colors;
 }
@@ -704,7 +716,8 @@ namespace
             const at::Tensor &coeffs,
             const at::optional<at::Tensor> &extra,
             const at::optional<at::Tensor> &depths,
-            const at::optional<at::Tensor> &masks
+            const at::optional<at::Tensor> &masks,
+            bool deterministic
         )
         {
             at::Tensor means_c    = means.contiguous();
@@ -793,6 +806,7 @@ namespace
             ctx->saved_data["need_coeffs"]      = need_coeffs;
             ctx->saved_data["need_extra"]       = need_extra;
             ctx->saved_data["need_depths"]      = need_depths;
+            ctx->saved_data["deterministic"]    = deterministic;
             return out;
         }
 
@@ -827,6 +841,7 @@ namespace
             const bool need_coeffs      = ctx->saved_data["need_coeffs"].toBool();
             const bool need_extra       = ctx->saved_data["need_extra"].toBool();
             const bool need_depths      = ctx->saved_data["need_depths"].toBool();
+            const bool deterministic    = ctx->saved_data["deterministic"].toBool();
             at::Tensor v_means, v_viewmats, v_viewmats_rs, v_coeffs, v_extra, v_depths;
 
             if(need_means || need_viewmats || need_viewmats_rs || need_coeffs)
@@ -868,7 +883,8 @@ namespace
                     v_coeffs_out,
                     need_means ? at::optional<at::Tensor>(v_means) : c10::nullopt,
                     need_viewmats ? at::optional<at::Tensor>(v_viewmats) : c10::nullopt,
-                    need_viewmats_rs ? at::optional<at::Tensor>(v_viewmats_rs) : c10::nullopt
+                    need_viewmats_rs ? at::optional<at::Tensor>(v_viewmats_rs) : c10::nullopt,
+                    deterministic
                 );
                 if(need_coeffs)
                 {
@@ -889,7 +905,7 @@ namespace
             }
 
             // grads in forward-input order (non-tensor inputs -> undefined Tensor).
-            torch::autograd::variable_list grads(18);
+            torch::autograd::variable_list grads(19);
             grads[11] = v_means;
             grads[12] = v_viewmats;
             grads[13] = v_viewmats_rs;
@@ -919,7 +935,8 @@ at::Tensor assemble_proj_features(
     const at::Tensor &coeffs,
     const at::optional<at::Tensor> &extra,
     const at::optional<at::Tensor> &depths,
-    const at::optional<at::Tensor> &masks
+    const at::optional<at::Tensor> &masks,
+    bool deterministic
 )
 {
     check_spherical_harmonics_degree(degrees_to_use);
@@ -941,7 +958,8 @@ at::Tensor assemble_proj_features(
         coeffs,
         extra,
         depths,
-        masks
+        masks,
+        deterministic
     );
 }
 
@@ -958,9 +976,11 @@ SphericalHarmonicsBwdResult spherical_harmonics_bwd_privateuseone(
     const SphericalHarmonicsGrad &grad,
     bool compute_v_means,
     bool compute_v_viewmats,
-    bool compute_v_viewmats_rs
+    bool compute_v_viewmats_rs,
+    bool deterministic
 )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     DEVICE_GUARD(means);
     check_spherical_harmonics_inputs(
         degrees_to_use, means, viewmats, coeffs, masks, batch_ids, camera_ids, gaussian_ids, viewmats_rs
@@ -1030,9 +1050,11 @@ SphericalHarmonicsBwdResult spherical_harmonics_l1_plus_bwd_privateuseone(
     const SphericalHarmonicsGrad &grad,
     bool compute_v_means,
     bool compute_v_viewmats,
-    bool compute_v_viewmats_rs
+    bool compute_v_viewmats_rs,
+    bool deterministic
 )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     DEVICE_GUARD(means);
     check_spherical_harmonics_l1_plus_inputs(
         degrees_to_use, means, viewmats, shN, masks, batch_ids, camera_ids, gaussian_ids, viewmats_rs
