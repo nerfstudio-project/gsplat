@@ -889,6 +889,175 @@ __global__ void spherical_harmonics_bwd_kernel(
     }
 }
 
+// One thread per coefficient row (looping over all D channels in deterministic
+// order). Avoids warp-level coalesced_threads() reconvergence and
+// warp-straddling gpuAtomicAdd races on v_means / v_viewdirs for all D.
+template<typename scalar_t, typename opmath_t, int DEGREE>
+__global__ void spherical_harmonics_bwd_per_gaussian_kernel(
+    const int64_t gaussian_offset,
+    const int64_t gaussian_count,
+    const uint32_t B,
+    const uint32_t C,
+    const uint32_t N,
+    const uint32_t K,
+    const uint32_t D,
+    const float *__restrict__ means,
+    const float *__restrict__ viewmats,
+    const float *__restrict__ camera_offsets,
+    const scalar_t *__restrict__ coeffs, // [N, K, D] or [nnz, K, D]
+    const bool *__restrict__ masks,      // [..., N] or [nnz]
+    const int64_t *__restrict__ batch_ids,
+    const int64_t *__restrict__ camera_ids,
+    const int64_t *__restrict__ gaussian_ids,
+    const opmath_t *__restrict__ v_colors, // [..., N, D] or [nnz, D]
+    scalar_t *__restrict__ v_coeffs,       // [N, K, D] or [nnz, K, D]
+    float *__restrict__ v_means,
+    float *__restrict__ v_viewdirs // [..., N, 3] or [nnz, 3] optional
+)
+{
+    const int64_t idx = cg::this_grid().thread_rank();
+    if(idx >= gaussian_count)
+    {
+        return;
+    }
+
+    constexpr int MAX_K        = (DEGREE + 1) * (DEGREE + 1);
+    const bool packed          = batch_ids != nullptr;
+    const int64_t coeff_id     = idx + gaussian_offset;
+    const scalar_t *coeffs_ptr = coeffs + coeff_id * K * D;
+    scalar_t *v_coeffs_ptr     = v_coeffs + coeff_id * K * D;
+    const bool need_v_dir      = (DEGREE > 0) && (v_means != nullptr || v_viewdirs != nullptr);
+
+    if(packed)
+    {
+        const int64_t output_id = coeff_id;
+        if(masks != nullptr && !masks[output_id])
+        {
+            for(uint32_t k = 0; k < K; ++k)
+            {
+                for(uint32_t c = 0; c < D; ++c)
+                {
+                    v_coeffs_ptr[static_cast<int64_t>(k) * D + c] = static_cast<scalar_t>(0.f);
+                }
+            }
+            return;
+        }
+
+        const int64_t batch_id     = batch_ids[output_id];
+        const int64_t camera_id    = camera_ids[output_id];
+        const int64_t gaussian_id  = gaussian_ids[output_id];
+        const int64_t image_offset = batch_id * C + camera_id;
+        const float *mean          = means + (batch_id * N + gaussian_id) * 3;
+        const vec3 dir             = view_direction_from_camera_data(mean, viewmats, camera_offsets, image_offset);
+        vec3 v_dir_sum             = {0.f, 0.f, 0.f};
+
+        for(uint32_t c = 0; c < D; ++c)
+        {
+            std::array<opmath_t, MAX_K> acc{};
+            vec3 v_dir = {0.f, 0.f, 0.f};
+            sh_coeffs_to_color_fast_vjp<scalar_t>(
+                DEGREE, D, c, dir, coeffs_ptr, v_colors + output_id * D, acc.data(), need_v_dir ? &v_dir : nullptr
+            );
+            if(need_v_dir)
+            {
+                v_dir_sum.x += v_dir.x;
+                v_dir_sum.y += v_dir.y;
+                v_dir_sum.z += v_dir.z;
+            }
+
+#pragma unroll
+            for(int k = 0; k < MAX_K; ++k)
+            {
+                if(static_cast<uint32_t>(k) < K)
+                {
+                    v_coeffs_ptr[static_cast<int64_t>(k) * D + c] = static_cast<scalar_t>(acc[k]);
+                }
+            }
+            for(uint32_t k = static_cast<uint32_t>(MAX_K); k < K; ++k)
+            {
+                v_coeffs_ptr[static_cast<int64_t>(k) * D + c] = static_cast<scalar_t>(0.f);
+            }
+        }
+
+        if(need_v_dir)
+        {
+            if(v_means != nullptr)
+            {
+                float *v_mean = v_means + (batch_id * N + gaussian_id) * 3;
+                gpuAtomicAdd(v_mean, v_dir_sum.x);
+                gpuAtomicAdd(v_mean + 1, v_dir_sum.y);
+                gpuAtomicAdd(v_mean + 2, v_dir_sum.z);
+            }
+            if(v_viewdirs != nullptr)
+            {
+                float *v_dir_out = v_viewdirs + output_id * 3;
+                v_dir_out[0]     = v_dir_sum.x;
+                v_dir_out[1]     = v_dir_sum.y;
+                v_dir_out[2]     = v_dir_sum.z;
+            }
+        }
+        return;
+    }
+
+    // Unpacked mode: thread coeff_id is the exclusive writer for v_coeffs,
+    // v_means[(batch_id, coeff_id)], and v_viewdirs[(dense_image_id, coeff_id)],
+    // so no atomics are required even across multiple batches/cameras.
+    const uint32_t image_count = B * C;
+    for(uint32_t c = 0; c < D; ++c)
+    {
+        std::array<opmath_t, MAX_K> acc{};
+        for(uint32_t dense_image_id = 0; dense_image_id < image_count; ++dense_image_id)
+        {
+            const int64_t output_id = static_cast<int64_t>(dense_image_id) * N + coeff_id;
+            if(masks != nullptr && !masks[output_id])
+            {
+                continue;
+            }
+
+            const int64_t batch_id     = dense_image_id / C;
+            const int64_t camera_id    = dense_image_id % C;
+            const int64_t image_offset = batch_id * C + camera_id;
+            const float *mean          = means + (batch_id * N + coeff_id) * 3;
+            const vec3 dir             = view_direction_from_camera_data(mean, viewmats, camera_offsets, image_offset);
+            vec3 v_dir                 = {0.f, 0.f, 0.f};
+            sh_coeffs_to_color_fast_vjp<scalar_t>(
+                DEGREE, D, c, dir, coeffs_ptr, v_colors + output_id * D, acc.data(), need_v_dir ? &v_dir : nullptr
+            );
+
+            if(need_v_dir)
+            {
+                if(v_means != nullptr)
+                {
+                    float *v_mean  = v_means + (batch_id * N + coeff_id) * 3;
+                    v_mean[0]     += v_dir.x;
+                    v_mean[1]     += v_dir.y;
+                    v_mean[2]     += v_dir.z;
+                }
+                if(v_viewdirs != nullptr)
+                {
+                    float *v_dir_out  = v_viewdirs + output_id * 3;
+                    v_dir_out[0]     += v_dir.x;
+                    v_dir_out[1]     += v_dir.y;
+                    v_dir_out[2]     += v_dir.z;
+                }
+            }
+        }
+
+#pragma unroll
+        for(int k = 0; k < MAX_K; ++k)
+        {
+            if(static_cast<uint32_t>(k) < K)
+            {
+                v_coeffs_ptr[static_cast<int64_t>(k) * D + c] = static_cast<scalar_t>(acc[k]);
+            }
+        }
+        for(uint32_t k = static_cast<uint32_t>(MAX_K); k < K; ++k)
+        {
+            v_coeffs_ptr[static_cast<int64_t>(k) * D + c] = static_cast<scalar_t>(0.f);
+        }
+    }
+}
+
 void launch_spherical_harmonics_bwd_kernel(
     // inputs
     const uint32_t degrees_to_use,
@@ -905,7 +1074,8 @@ void launch_spherical_harmonics_bwd_kernel(
     at::Tensor v_coeffs,
     at::optional<at::Tensor> v_means,
     at::optional<at::Tensor> v_viewmats,
-    at::optional<at::Tensor> v_viewmats_rs
+    at::optional<at::Tensor> v_viewmats_rs,
+    const bool deterministic
 )
 {
     const uint32_t D = coeffs.size(-1);
@@ -918,18 +1088,23 @@ void launch_spherical_harmonics_bwd_kernel(
     auto stream                 = at::cuda::getCurrentCUDAStream();
     const bool needs_v_viewdirs = v_viewmats.has_value() || v_viewmats_rs.has_value();
 
-    // One thread per (coefficient row, channel). Dense mode loops over B * C
-    // images internally; packed mode has one coefficient row per output.
     const int64_t coefficient_rows = batch_ids.has_value() ? E : N;
     int64_t n_elements             = coefficient_rows * D;
-    constexpr unsigned int threads = 256;
-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
-
     if(n_elements == 0)
     {
         // skip the kernel launch if there are no elements
         return;
     }
+
+    // One thread per (coefficient row, channel), except when determinism is
+    // requested with direction gradients, where per-Gaussian iteration avoids
+    // coalesced_threads() reconvergence and warp-straddling atomicAdd races for
+    // all channel counts D.
+    constexpr unsigned int threads  = 256;
+    const bool use_per_gaussian_bwd = deterministic && (v_means.has_value() || needs_v_viewdirs);
+    unsigned int blocks             = static_cast<unsigned int>(
+        ::cuda::ceil_div<int64_t>(use_per_gaussian_bwd ? coefficient_rows : n_elements, threads)
+    );
 
     at::Tensor v_viewdirs;
     if(needs_v_viewdirs)
@@ -953,35 +1128,46 @@ void launch_spherical_harmonics_bwd_kernel(
         AT_WRAP(
             [&]()
             {
-                using opmath_t        = at::opmath_type<scalar_t>;
-                auto *masks_ptr       = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;
-                auto *v_colors_ptr    = v_colors.const_data_ptr<opmath_t>();
+                using opmath_t     = at::opmath_type<scalar_t>;
+                auto *masks_ptr    = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;
+                auto *v_colors_ptr = v_colors.const_data_ptr<opmath_t>();
+                auto launch_bwd    = [&](auto kernel_fn)
+                {
+                    kernel_fn<<<blocks, threads, 0, stream>>>(
+                        0,
+                        coefficient_rows,
+                        B,
+                        C,
+                        N,
+                        K,
+                        D,
+                        means.const_data_ptr<float>(),
+                        viewmats.const_data_ptr<float>(),
+                        camera_offsets.defined() ? camera_offsets.const_data_ptr<float>() : nullptr,
+                        coeffs.const_data_ptr<scalar_t>(),
+                        masks_ptr,
+                        batch_ids.has_value() ? batch_ids.value().const_data_ptr<int64_t>() : nullptr,
+                        camera_ids.has_value() ? camera_ids.value().const_data_ptr<int64_t>() : nullptr,
+                        gaussian_ids.has_value() ? gaussian_ids.value().const_data_ptr<int64_t>() : nullptr,
+                        v_colors_ptr,
+                        v_coeffs.data_ptr<scalar_t>(),
+                        v_means.has_value() ? v_means.value().data_ptr<float>() : nullptr,
+                        needs_v_viewdirs ? v_viewdirs.data_ptr<float>() : nullptr
+                    );
+                };
                 const bool dispatched = dispatch::dispatch(
                     dispatch::IntParam<0, 1, 2, 3, 4>{static_cast<int>(degrees_to_use)},
                     [&]<typename DegConst>()
                     {
                         constexpr int DEGREE = DegConst::value;
-                        spherical_harmonics_bwd_kernel<scalar_t, opmath_t, DEGREE><<<blocks, threads, 0, stream>>>(
-                            0,
-                            coefficient_rows,
-                            B,
-                            C,
-                            N,
-                            K,
-                            D,
-                            means.const_data_ptr<float>(),
-                            viewmats.const_data_ptr<float>(),
-                            camera_offsets.defined() ? camera_offsets.const_data_ptr<float>() : nullptr,
-                            coeffs.const_data_ptr<scalar_t>(),
-                            masks_ptr,
-                            batch_ids.has_value() ? batch_ids.value().const_data_ptr<int64_t>() : nullptr,
-                            camera_ids.has_value() ? camera_ids.value().const_data_ptr<int64_t>() : nullptr,
-                            gaussian_ids.has_value() ? gaussian_ids.value().const_data_ptr<int64_t>() : nullptr,
-                            v_colors_ptr,
-                            v_coeffs.data_ptr<scalar_t>(),
-                            v_means.has_value() ? v_means.value().data_ptr<float>() : nullptr,
-                            needs_v_viewdirs ? v_viewdirs.data_ptr<float>() : nullptr
-                        );
+                        if(use_per_gaussian_bwd)
+                        {
+                            launch_bwd(spherical_harmonics_bwd_per_gaussian_kernel<scalar_t, opmath_t, DEGREE>);
+                        }
+                        else
+                        {
+                            launch_bwd(spherical_harmonics_bwd_kernel<scalar_t, opmath_t, DEGREE>);
+                        }
                         C10_CUDA_KERNEL_LAUNCH_CHECK();
                     }
                 );
