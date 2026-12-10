@@ -83,7 +83,7 @@ void launch_adam_kernel(
 )
 {
     const uint32_t N = param.size(0);
-    const uint32_t D = param.numel() / N;
+    const uint32_t D = static_cast<uint32_t>(c10::multiply_integers(param.sizes().slice(1)));
 
     // parallel over [N, ...]
     int64_t n_elements = N * D;

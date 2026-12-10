@@ -61,7 +61,6 @@ class SelectiveAdam(torch.optim.Adam):
 
     @torch.no_grad()
     def step(self, visibility):
-        N = visibility.numel()
         for group in self.param_groups:
             lr = group["lr"]
             eps = group["eps"]
@@ -86,7 +85,6 @@ class SelectiveAdam(torch.optim.Adam):
             stored_state = self.state.get(param, None)
             exp_avg = stored_state["exp_avg"]
             exp_avg_sq = stored_state["exp_avg_sq"]
-            M = param.numel() // N
 
             adam(
                 param,
