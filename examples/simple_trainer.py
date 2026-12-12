@@ -183,6 +183,8 @@ class Config:
     strategy: Union[DefaultStrategy, MCMCStrategy] = field(
         default_factory=DefaultStrategy
     )
+    # Use Tailor to budget growth and select Gaussians for refinement.
+    tailor: bool = False
     # Use packed mode for rasterization, this leads to less memory usage but slightly slower.
     packed: bool = False
     # Use sparse gradients for optimization. (experimental)
@@ -478,6 +480,12 @@ class Runner:
                 f"Post-processing ({cfg.post_processing}) requires single-GPU training, "
                 f"but world_size={world_size}."
             )
+
+        if cfg.tailor:
+            from tailor import Tailor
+
+            self.tailor = Tailor(cfg, self.trainset)
+            cfg.strategy = self.tailor.strategy
 
         # Model
         feature_dim = 32 if cfg.app_opt else None
@@ -863,6 +871,10 @@ class Runner:
         )
         trainloader_iter = iter(trainloader)
 
+        # For a one-update run the teacher is the initial model.
+        if cfg.tailor and self.tailor.strategy.selection_step == -1:
+            self.tailor.select(self, sh_degree=0)
+
         # Training loop.
         global_tic = time.time()
         pbar = tqdm.tqdm(range(init_step, max_steps))
@@ -1162,6 +1174,8 @@ class Runner:
             # Skip structural updates while Gaussians are frozen for PPISP controller distillation.
             if self._gaussians_frozen:
                 pass
+            elif cfg.tailor and step == self.tailor.strategy.selection_step:
+                self.tailor.select(self, sh_degree_to_use)
             elif isinstance(self.cfg.strategy, DefaultStrategy):
                 self.cfg.strategy.step_post_backward(
                     params=self.splats,
@@ -1511,6 +1525,11 @@ class Runner:
 
 
 def main(local_rank: int, world_rank, world_size: int, cfg: Config):
+    if cfg.tailor:
+        from tailor import validate_tailor
+
+        validate_tailor(cfg, world_size)
+
     # Import post-processing modules based on configuration
     # These imports must be here (not in __main__) for distributed workers
     if cfg.post_processing == "bilateral_grid":
