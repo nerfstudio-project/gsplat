@@ -50,7 +50,15 @@ def _setup(strategy, device="cpu"):
         }
         strategy.step_pre_backward(params, optimizers, state, index, info)
         (means2d[0, :, 0] * torch.tensor(gradients, device=device)).sum().backward()
-        strategy.step_post_backward(params, optimizers, state, index, info, scene=scene)
+        strategy.step_post_backward(
+            params,
+            optimizers,
+            state,
+            index,
+            info,
+            scene=scene,
+            score_fn=lambda: torch.ones(count, device=device),
+        )
         scene.validate()
 
     return scene, optimizers, state, step
