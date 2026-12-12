@@ -2,5 +2,6 @@
 """Experimental scene-based Gaussian budgets."""
 
 from .observations import CameraObservation
+from .view_coverage import ViewCoverage, compute_coverage
 
-__all__ = ["CameraObservation"]
+__all__ = ["CameraObservation", "ViewCoverage", "compute_coverage"]
