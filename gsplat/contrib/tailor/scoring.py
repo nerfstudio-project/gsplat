@@ -26,9 +26,12 @@ def _score_contributors(
     accumulated_alpha: Tensor,
     colors: Tensor,
     background: Tensor,
+    *,
+    out: Tensor | None = None,
+    scale: float = 1.0,
 ) -> Tensor:
-    """Sum squared RGB changes per teacher row from padded [..., depth] hits."""
-    scores = colors.new_zeros(len(colors), dtype=torch.float64)
+    """Add scaled squared RGB changes per teacher row from padded hits."""
+    scores = colors.new_zeros(len(colors), dtype=torch.float64) if out is None else out
     if ids.numel() == 0:
         return scores
 
@@ -45,7 +48,7 @@ def _score_contributors(
     radiance = _sum_behind(weight * rgb) + background_weight * background
     color_behind = radiance / transmittance
     delta = weight * (rgb - color_behind)
-    scores.index_add_(0, rows, delta.square().sum(dim=-1)[valid])
+    scores.index_add_(0, rows, delta.square().sum(dim=-1)[valid], alpha=scale)
     return scores
 
 
