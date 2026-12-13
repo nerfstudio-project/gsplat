@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Save the scored Tailor teacher and restore it for final refinement."""
+"""Capture and restore the simple trainer's state at Tailor selection."""
 
 from __future__ import annotations
 
 import hashlib
-import os
-import pickle
 import random
-import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -16,6 +13,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from torch.utils.data import RandomSampler
+
+from gsplat.contrib.tailor.teacher_state import (
+    TeacherFormatError,
+    load_teacher,
+    save_teacher,
+)
 
 if TYPE_CHECKING:
     from datasets.colmap import Dataset
@@ -135,30 +138,6 @@ def restore_training_state(
         torch.cuda.set_rng_state(rng["cuda"], runner.device)
 
 
-def _plain(value):
-    # The scene-dependent means learning rate can be a NumPy scalar.
-    # Keep the entire file readable with torch.load(weights_only=True).
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, dict):
-        return {k: _plain(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_plain(v) for v in value]
-    return value
-
-
-def _atomic_save(state: dict, path: Path) -> None:
-    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    try:
-        with temporary as f:
-            torch.save(state, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary.name, path)
-    finally:
-        Path(temporary.name).unlink(missing_ok=True)
-
-
 class TeacherWriter:
     """Track the training inputs and shuffle order only for --save-teacher."""
 
@@ -177,8 +156,6 @@ class TeacherWriter:
         strategy = runner.cfg.strategy
         completed = strategy.selection_step + 1
         state = {
-            "format": "gsplat.tailor.teacher",
-            "version": 1,
             "completed": completed,
             "sh_degree": sh_degree,
             "config": training_config(runner.cfg),
@@ -191,51 +168,14 @@ class TeacherWriter:
             "sampler": self.sampler.state_dict(completed),
             "rng": _rng_state(runner.splats["means"].device),
         }
-        _validate(state)
+        _validate_training_state(state)
         path = Path(runner.ckpt_dir) / "teacher.pt"
-        _atomic_save(_plain(state), path)
+        save_teacher(path, state)
         print(f"[Tailor] Saved teacher to {path}")
 
 
-def _validate_rows(state: dict) -> None:
-    splats = state["splats"]
-    n = len(splats["means"])
-    if n == 0 or n > state["peak_count"]:
-        raise ValueError("Invalid Gaussian count")
-    scores = state["scores"]
-    if scores.shape != (n,):
-        raise ValueError("Expected one score per teacher row")
-    if scores.is_complex() or not (torch.isfinite(scores) & (scores >= 0)).all():
-        raise ValueError("Invalid teacher scores")
-
-    shapes = {
-        "means": (n, 3),
-        "quats": (n, 4),
-        "scales": (n, 3),
-        "opacities": (n,),
-        "sh0": (n, 1, 3),
-        "shN": (n, (state["config"]["sh_degree"] + 1) ** 2 - 1, 3),
-    }
-    for name, shape in shapes.items():
-        param = splats[name]
-        opt = state["optimizers"][name]
-        group = opt["param_groups"][0]
-        if param.shape != shape or group["name"] != name:
-            raise ValueError(f"Invalid parameter or optimizer for {name}")
-        if state["completed"]:
-            moments = opt["state"][group["params"][0]]
-            if moments["step"] != state["completed"] or any(
-                moments[k].shape != shape for k in ("exp_avg", "exp_avg_sq")
-            ):
-                raise ValueError(f"Misaligned Adam moments for {name}")
-
-
-def _validate(state: dict) -> None:
-    if not isinstance(state, dict) or state.get("format") != "gsplat.tailor.teacher":
-        raise ValueError("Expected a Tailor teacher. Use --ckpt for evaluation files.")
-    if state.get("version") != 1:
-        raise ValueError("Unsupported Tailor teacher version")
-
+def _validate_training_state(state: dict) -> None:
+    """Check the schedule, Adam state and shuffle order used by this trainer."""
     cfg = state["config"]
     completed = state["completed"]
     if (
@@ -250,7 +190,20 @@ def _validate(state: dict) -> None:
     degree = min(max(completed - 1, 0) // cfg["sh_degree_interval"], cfg["sh_degree"])
     if degree != state["sh_degree"]:
         raise ValueError("Inconsistent active SH degree")
-    _validate_rows(state)
+    if state["splats"]["shN"].shape[1] != (cfg["sh_degree"] + 1) ** 2 - 1:
+        raise ValueError("Inconsistent stored SH degree")
+
+    for name, param in state["splats"].items():
+        opt = state["optimizers"][name]
+        group = opt["param_groups"][0]
+        if group["name"] != name:
+            raise ValueError(f"Invalid optimizer for {name}")
+        if completed:
+            moments = opt["state"][group["params"][0]]
+            if moments["step"] != completed or any(
+                moments[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq")
+            ):
+                raise ValueError(f"Misaligned Adam moments for {name}")
 
     sampler = state["sampler"]
     size = len(state["data"]["train_names"])
@@ -278,18 +231,12 @@ def read_teacher(
 ) -> dict:
     """Validate a teacher on CPU before applying anything to a live run."""
     try:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        _validate(state)
-    except (
-        EOFError,
-        pickle.UnpicklingError,
-        RuntimeError,
-        KeyError,
-        IndexError,
-        TypeError,
-        AttributeError,
-    ) as exc:
-        raise ValueError(f"Incomplete or unreadable Tailor teacher {path}") from exc
+        state = load_teacher(path)
+        _validate_training_state(state)
+    except TeacherFormatError as exc:
+        raise ValueError(f"{exc}. Use --ckpt for evaluation files.") from exc
+    except (KeyError, IndexError, TypeError, AttributeError, RuntimeError) as exc:
+        raise ValueError(f"Incomplete training state in {path}") from exc
     if trainset is not None and state["data"] != data_identity(trainset):
         raise ValueError("Training split or COLMAP data changed")
     if cfg is not None and state["config"] != training_config(cfg):

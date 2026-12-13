@@ -11,7 +11,46 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from examples.tailor_teacher_state import TrainingSampler, read_teacher
 from gsplat.contrib.tailor import TailorStrategy
+from gsplat.contrib.tailor.teacher_state import load_teacher, save_teacher
 from gsplat.strategy import DefaultStrategy
+
+
+@pytest.fixture
+def teacher():
+    return {
+        "completed": 3,
+        "sh_degree": 1,
+        "peak_count": 4,
+        "scores": torch.tensor([0.0, 5e-5, 0.0, 2e-5], dtype=torch.float64),
+        "splats": {
+            "means": torch.arange(12).float().reshape(4, 3),
+            "scales": torch.zeros(4, 3),
+            "quats": torch.ones(4, 4),
+            "opacities": torch.zeros(4),
+            "sh0": torch.zeros(4, 1, 3),
+            "shN": torch.zeros(4, 3, 3),
+        },
+    }
+
+
+def test_teacher_without_example_training_state(tmp_path, teacher):
+    path = tmp_path / "teacher.pt"
+    teacher["sh_degree"] = 0  # The stored SH degree can exceed the active one.
+    save_teacher(path, teacher)
+    saved = load_teacher(path)
+    assert saved.pop("format") == "gsplat.tailor.teacher"
+    assert saved.pop("version") == 1
+    torch.testing.assert_close(saved, teacher, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="Incomplete training state"):
+        read_teacher(path)
+
+
+def test_invalid_teacher_rows_are_not_saved(tmp_path, teacher):
+    path = tmp_path / "teacher.pt"
+    teacher["splats"]["quats"] = torch.zeros(3, 4)
+    with pytest.raises(ValueError, match="quats"):
+        save_teacher(path, teacher)
+    assert not path.exists()
 
 
 def test_prefetch_does_not_advance_consumed_cursor():
@@ -60,7 +99,7 @@ class _Config:
 
 
 @pytest.fixture
-def run(tmp_path, monkeypatch):
+def run(tmp_path, monkeypatch, teacher):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
     import tailor
 
@@ -88,16 +127,7 @@ def run(tmp_path, monkeypatch):
     cfg = _Config(DefaultStrategy())
     helper = tailor.Tailor(cfg, trainset)
     cfg.strategy = helper.strategy
-    splats = torch.nn.ParameterDict(
-        dict(
-            means=torch.arange(12).float().reshape(4, 3),
-            scales=torch.zeros(4, 3),
-            quats=torch.ones(4, 4),
-            opacities=torch.zeros(4),
-            sh0=torch.zeros(4, 1, 3),
-            shN=torch.zeros(4, 3, 3),
-        )
-    )
+    splats = torch.nn.ParameterDict(teacher["splats"])
     opts = {
         k: torch.optim.Adam([{"params": [p], "name": k}], lr=np.float64(0.01))
         for k, p in splats.items()
@@ -111,8 +141,9 @@ def run(tmp_path, monkeypatch):
         scene=None,
         trainset=trainset,
     )
-    scores = torch.tensor([0.0, 5e-5, 0.0, 2e-5], dtype=torch.float64)
-    monkeypatch.setattr(tailor, "score_teacher", lambda *args, **kwargs: scores)
+    monkeypatch.setattr(
+        tailor, "score_teacher", lambda *args, **kwargs: teacher["scores"]
+    )
     scheduler = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.9)
     # The three training images take us exactly to selection at update 3.
     for _ in DataLoader(trainset, sampler=helper.teacher_writer.sampler):
@@ -235,9 +266,7 @@ def test_wrong_inputs_and_incomplete_files(run):
         read_teacher(damaged)
 
 
-def test_interrupted_write_preserves_previous_file(tmp_path, monkeypatch):
-    from examples.tailor_teacher_state import _atomic_save
-
+def test_interrupted_write_preserves_previous_file(tmp_path, monkeypatch, teacher):
     path = tmp_path / "teacher.pt"
     path.write_bytes(b"previous")
 
@@ -247,6 +276,6 @@ def test_interrupted_write_preserves_previous_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(torch, "save", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        _atomic_save({}, path)
+        save_teacher(path, teacher)
     assert path.read_bytes() == b"previous"
     assert list(tmp_path.iterdir()) == [path]
