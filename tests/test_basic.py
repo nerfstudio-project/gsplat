@@ -5599,6 +5599,44 @@ def test_rasterization_cpp_classic_absgrad_is_optional():
     assert meta["means2d"].absgrad.abs().sum() > 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgs(), reason="3DGS support isn't built in")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_rasterization_cpp_classic_absgrad_across_channels(packed, cancel):
+    torch.manual_seed(13)
+    scene = _make_cpp_classic_rasterization_scene(n_channels=3)
+    scene["means"].requires_grad_(True)
+    # Identical channels let us cancel the first channel with the last.
+    scene["colors"] = scene["colors"][..., :1].expand(-1, 3).contiguous()
+
+    def run(chunk):
+        colors, _, meta = gsplat.rasterization(
+            **scene,
+            width=48,
+            height=40,
+            packed=packed,
+            absgrad=True,
+            channel_chunk=chunk,
+        )
+        loss = colors[..., 0].sum()
+        if cancel:
+            loss = loss - colors[..., 2].sum()
+        (grad,) = torch.autograd.grad(loss, scene["means"])
+        return grad, meta["means2d"].absgrad
+
+    ref_grad, ref_absgrad = run(3)
+    grad, absgrad = run(1)
+    if cancel:
+        torch.testing.assert_close(
+            ref_absgrad, torch.zeros_like(ref_absgrad), atol=1e-5, rtol=0
+        )
+    else:
+        assert ref_absgrad.abs().sum() > 0
+    torch.testing.assert_close(grad, ref_grad, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(absgrad, ref_absgrad, atol=1e-5, rtol=1e-4)
+
+
 def _set_rasterization_scene_requires_grad(scene: dict, names: Tuple[str, ...]) -> None:
     for name in names:
         tensor = scene[name]

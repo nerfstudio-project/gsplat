@@ -1341,8 +1341,9 @@ Rasterization3DGSResult rasterization_3dgs(
     isect_offsets                            = isect_offsets.reshape(isect_offsets_shape);
 
     // --- Rasterize feature chunks ----------------------------------------
-    // Render at most channel_chunk feature channels per raster call, then
-    // concatenate the chunks.
+    // AbsGrad takes the absolute value after summing signed channel
+    // contributions per pixel. Separate raster calls cannot recover that
+    // cancellation from their per-chunk absolute gradients.
     std::vector<at::Tensor> render_color_chunks;
     at::Tensor render_alphas;
     at::Tensor render_normals = at::empty({0}, means.options());
@@ -1350,9 +1351,10 @@ Rasterization3DGSResult rasterization_3dgs(
     at::Tensor raster_isect_offsets = isect_offsets.contiguous();
     at::Tensor raster_flatten_ids   = isects.flatten_ids.contiguous();
     const int64_t channels          = projected_features.size(-1);
-    for(int64_t start = 0; start < channels; start += channel_chunk)
+    const int64_t chunk_size        = absgrad && !with_eval3d ? channels : channel_chunk;
+    for(int64_t start = 0; start < channels; start += chunk_size)
     {
-        const int64_t end         = std::min(start + channel_chunk, channels);
+        const int64_t end         = std::min(start + chunk_size, channels);
         at::Tensor features_chunk = channel_chunk_or_contiguous(projected_features, start, end);
         at::optional<at::Tensor> backgrounds_chunk;
         if(render_backgrounds.has_value())
@@ -1429,8 +1431,6 @@ Rasterization3DGSResult rasterization_3dgs(
             {
                 render_alphas = raster.alphas;
             }
-            // The observable absgrad holder is the one from the final chunk's
-            // rasterize call.
             absgrad_holder = raster.means2d_absgrad;
         }
 #    else
