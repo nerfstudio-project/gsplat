@@ -411,9 +411,6 @@ class Runner:
         self.ply_dir = f"{cfg.result_dir}/ply"
         os.makedirs(self.ply_dir, exist_ok=True)
 
-        # Tensorboard
-        self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
-
         # Load data: Training data should contain initial points and colors.
         if cfg.data_type == "ncore":
             if cfg.cache_images:
@@ -487,6 +484,9 @@ class Runner:
             self.tailor = Tailor(cfg, self.trainset)
             cfg.strategy = self.tailor.strategy
 
+        # Start logging only after validating the training data.
+        self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
+
         # Model
         feature_dim = 32 if cfg.app_opt else None
         self.splats, self.optimizers = create_splats_with_optimizers(
@@ -512,6 +512,8 @@ class Runner:
             world_rank=world_rank,
             world_size=world_size,
         )
+        if cfg.tailor and self.tailor.teacher is not None:
+            self.tailor.restore_splats(self.splats)
         self.scene = GaussianScene.from_splats(self.splats, id="scene")
         self.splats = self.scene.splats
         self.stage = Stage()
@@ -818,7 +820,6 @@ class Runner:
                 yaml.dump(vars(cfg), f)
 
         max_steps = cfg.max_steps
-        init_step = 0
 
         schedulers = [
             # means has a learning rate schedule, that end at 0.01 of the initial value
@@ -861,21 +862,19 @@ class Runner:
         if cfg.cache_images:
             # before the loader starts its workers, which then share the cache
             self.trainset.preload_images()
-        teacher_writer = self.tailor.teacher_writer if cfg.tailor else None
+        sampler = self.tailor.sampler if cfg.tailor else None
         trainloader = torch.utils.data.DataLoader(
             self.trainset,
             batch_size=cfg.batch_size,
-            shuffle=teacher_writer is None,
-            sampler=teacher_writer.sampler if teacher_writer else None,
+            shuffle=sampler is None,
+            sampler=sampler,
             num_workers=4,
             persistent_workers=True,
             pin_memory=True,
         )
         trainloader_iter = iter(trainloader)
 
-        # For a one-update run the teacher is the initial model.
-        if cfg.tailor and self.tailor.strategy.selection_step == -1:
-            self.tailor.select(self, 0, schedulers)
+        init_step = self.tailor.start(self, schedulers) if cfg.tailor else 0
 
         # Training loop.
         global_tic = time.time()

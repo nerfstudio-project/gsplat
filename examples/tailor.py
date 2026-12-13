@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
@@ -62,11 +63,25 @@ class Tailor:
     """Keep fixed cameras and coverage weights outside the per-row strategy state."""
 
     def __init__(self, cfg: Config, trainset: Dataset) -> None:
+        self.teacher = getattr(cfg, "teacher", None)
         self.teacher_writer = None
+        self.sampler = None
+        if self.teacher is not None:
+            from tailor_teacher_state import TrainingSampler, data_identity
+
+            if self.teacher["data"] != data_identity(trainset):
+                raise ValueError("Training split or COLMAP data changed")
+            cfg.teacher = None  # Keep the loaded tensors out of cfg.yml.
+            self.sampler = TrainingSampler(trainset, self.teacher["sampler"])
+            self.strategy = cfg.strategy
+            self.strategy.peak_count = self.teacher["peak_count"]
+            return
+
         if getattr(cfg, "save_teacher", False):
             from tailor_teacher_state import TeacherWriter
 
             self.teacher_writer = TeacherWriter(trainset)
+            self.sampler = self.teacher_writer.sampler
 
         parser = trainset.parser
         observations = training_observations(trainset)
@@ -92,8 +107,36 @@ class Tailor:
             initial_count=len(parser.points),
             exploration_cap=coverage.exploration_cap,
             max_steps=cfg.max_steps,
+            lambda_scale=getattr(cfg, "lambda_scale", 1.0),
         )
         print(f"[Tailor] Exploration cap {coverage.exploration_cap} Gaussians")
+
+    @torch.no_grad()
+    def restore_splats(self, splats: torch.nn.ParameterDict) -> None:
+        """Keep the optimizer parameter references while replacing the SfM rows."""
+        for name, param in splats.items():
+            param.set_(self.teacher["splats"][name].to(param.device))
+
+    def start(self, runner: Runner, schedulers) -> int:
+        """Return the first training step after the loader has seeded its workers."""
+        if self.teacher is None:
+            # For a one-update run the teacher is the initial model.
+            if self.strategy.selection_step == -1:
+                self.select(runner, 0, schedulers)
+            return 0
+
+        from tailor_teacher_state import restore_training_state
+
+        teacher, self.teacher = self.teacher, None
+        restore_training_state(teacher, runner, schedulers)
+        self._select(runner, lambda: teacher["scores"])
+        completed = teacher["completed"]
+        # The teacher was written before this update's evaluation. Its loader
+        # also draws from the CPU generator used by the next training epoch.
+        if completed and completed in runner.cfg.eval_steps:
+            runner.eval(completed - 1)
+            runner.render_traj(completed - 1)
+        return completed
 
     def select(self, runner: Runner, sh_degree: int, schedulers=()) -> None:
         """Score the live teacher at the SH degree used for this update."""
@@ -116,9 +159,12 @@ class Tailor:
                 self.teacher_writer.save(runner, schedulers, sh_degree, scores)
             return scores
 
+        self._select(runner, score)
+
+    def _select(self, runner: Runner, score: Callable[[], torch.Tensor]) -> None:
         strategy = self.strategy
         strategy.step_post_backward(
-            params=splats,
+            params=runner.splats,
             optimizers=runner.optimizers,
             state=runner.strategy_state,
             step=strategy.selection_step,

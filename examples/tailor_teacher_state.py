@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Save and validate the scored Tailor teacher before selection."""
+"""Save the scored Tailor teacher and restore it for final refinement."""
 
 from __future__ import annotations
 
@@ -25,7 +25,19 @@ if TYPE_CHECKING:
 class TrainingSampler(RandomSampler):
     """Keep PyTorch's shuffle order, including its normal RNG consumption."""
 
+    def __init__(self, trainset: Dataset, saved: dict | None = None) -> None:
+        super().__init__(trainset)
+        self.saved = saved
+
     def __iter__(self) -> Iterator[int]:
+        if self.saved is not None:
+            # Finish this epoch, even if it is already exhausted. The next
+            # shuffle must wait until after any pending evaluation.
+            self.permutation = self.saved["permutation"]
+            consumed = self.saved["consumed"]
+            self.saved = None
+            yield from self.permutation[consumed:]
+            return
         self.permutation = list(super().__iter__())
         yield from self.permutation
 
@@ -81,7 +93,15 @@ def data_identity(trainset: Dataset) -> dict:
 def training_config(cfg: Config) -> dict:
     """Save resolved settings independently of paths and output requests."""
     settings = asdict(cfg)
-    for key in ("data_dir", "result_dir", "ckpt", "save_teacher"):
+    for key in (
+        "data_dir",
+        "result_dir",
+        "ckpt",
+        "save_teacher",
+        "resume",
+        "teacher",
+        "lambda_scale",
+    ):
         settings.pop(key, None)
     return settings
 
@@ -94,6 +114,25 @@ def _rng_state(device: torch.device) -> dict:
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
     }
+
+
+def restore_training_state(
+    teacher: dict,
+    runner: Runner,
+    schedulers: Sequence[torch.optim.lr_scheduler.LRScheduler],
+) -> None:
+    """Restore Adam and the random streams after loader and scheduler setup."""
+    for name, optimizer in runner.optimizers.items():
+        optimizer.load_state_dict(teacher["optimizers"][name])
+    for scheduler, state in zip(schedulers, teacher["schedulers"], strict=True):
+        scheduler.load_state_dict(state)
+
+    rng = teacher["rng"]
+    random.setstate(rng["python"])
+    np.random.set_state(rng["numpy"])
+    torch.set_rng_state(rng["torch"])
+    if rng["cuda"] is not None:
+        torch.cuda.set_rng_state(rng["cuda"], runner.device)
 
 
 def _plain(value):
@@ -229,6 +268,9 @@ def _validate(state: dict) -> None:
         cfg.get("backend") == "cuda" and not torch.is_tensor(rng["cuda"])
     ):
         raise ValueError("Missing Torch or CUDA RNG state")
+    # RandomSampler draws its epoch seeds from the default CPU generator.
+    if not torch.equal(sampler["generator"], rng["torch"]):
+        raise ValueError("Sampler and Torch RNG states disagree")
 
 
 def read_teacher(

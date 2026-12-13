@@ -10,6 +10,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from examples.tailor_teacher_state import TrainingSampler, read_teacher
+from gsplat.contrib.tailor import TailorStrategy
 from gsplat.strategy import DefaultStrategy
 
 
@@ -40,6 +41,11 @@ def test_prefetch_does_not_advance_consumed_cursor():
         stock = DataLoader(data, shuffle=True, **workers)
         assert [item.item() for item in stock] == saved["permutation"]
         assert [item.item() for item in stock] == epoch2
+
+        resumed = TrainingSampler(data, saved)
+        torch.set_rng_state(saved["generator"])
+        assert list(resumed) == saved["permutation"][1:]
+        assert list(resumed) == epoch2
 
 
 @dataclass
@@ -105,7 +111,7 @@ def run(tmp_path, monkeypatch):
         scene=None,
         trainset=trainset,
     )
-    scores = torch.tensor([0.0, 0.5, 0.0, 0.2], dtype=torch.float64)
+    scores = torch.tensor([0.0, 5e-5, 0.0, 2e-5], dtype=torch.float64)
     monkeypatch.setattr(tailor, "score_teacher", lambda *args, **kwargs: scores)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.9)
     # The three training images take us exactly to selection at update 3.
@@ -126,7 +132,7 @@ def test_teacher_preserves_rows_before_selection(run):
     teacher = read_teacher(path, trainset=run.trainset, cfg=run.cfg)
     assert teacher["completed"] == teacher["schedulers"][0]["last_epoch"] == 3
     assert teacher["sh_degree"] == 1
-    assert teacher["scores"].tolist() == [0, 0.5, 0, 0.2]
+    assert teacher["scores"].tolist() == [0, 5e-5, 0, 2e-5]
     assert teacher["sampler"]["consumed"] == 3
     for name, param in teacher["splats"].items():
         survivor = run.splats[name]
@@ -139,6 +145,60 @@ def test_teacher_preserves_rows_before_selection(run):
     assert teacher["rng"]["python"] == random.getstate()
     assert teacher["rng"]["numpy"][1] == np.random.get_state()[1].tolist()
     assert torch.equal(teacher["rng"]["torch"], torch.get_rng_state())
+
+
+@pytest.mark.parametrize("scale, rows", [(1, [1, 3]), (4, [1])])
+def test_resume_selects_saved_rows_and_adam_state(run, monkeypatch, scale, rows):
+    import tailor
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A teacher branch should skip coverage and scoring")
+
+    monkeypatch.setattr(tailor, "compute_coverage", unexpected)
+    monkeypatch.setattr(tailor, "score_teacher", unexpected)
+    teacher = read_teacher(run.ckpt_dir / "teacher.pt")
+    settings = dict(teacher["config"]["strategy"], lambda_scale=scale)
+    strategy = TailorStrategy(**settings)
+    cfg = _Config(strategy, save_teacher=False)
+    cfg.teacher = teacher
+    cfg.eval_steps = [3]
+    helper = tailor.Tailor(cfg, run.trainset)
+    splats = torch.nn.ParameterDict(
+        {k: torch.nn.Parameter(torch.zeros_like(p[:1])) for k, p in run.splats.items()}
+    )
+    opts = {k: torch.optim.Adam([p]) for k, p in splats.items()}
+    helper.restore_splats(splats)
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.1)
+    events = []
+    branch = SimpleNamespace(
+        cfg=cfg,
+        splats=splats,
+        optimizers=opts,
+        scene=None,
+        strategy_state=strategy.initialize_state(),
+        eval=lambda step: events.append(("eval", step)),
+        render_traj=lambda step: events.append(("render", step)),
+    )
+    # The teacher was saved at the end of the first epoch. Creating a new
+    # iterator consumes a worker seed that must not affect the next shuffle.
+    loader = DataLoader(run.trainset, sampler=helper.sampler)
+    assert list(loader) == []
+    assert helper.start(branch, [scheduler]) == 3
+    assert events == [("eval", 2), ("render", 2)]
+    assert torch.equal(torch.get_rng_state(), teacher["rng"]["torch"])
+    assert scheduler.state_dict() == teacher["schedulers"][0]
+    assert strategy.teacher_count == 4 and strategy.retained_count == len(rows)
+    for name, param in splats.items():
+        assert torch.equal(param, teacher["splats"][name][rows])
+        saved = teacher["optimizers"][name]
+        assert opts[name].param_groups[0]["lr"] == saved["param_groups"][0]["lr"]
+        moments = opts[name].state[param]
+        assert moments["step"] == 3
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(moments[key], saved["state"][0][key][rows])
+        param.grad = torch.ones_like(param)
+        opts[name].step()
+        assert moments["step"] == 4
 
 
 def test_wrong_inputs_and_incomplete_files(run):
