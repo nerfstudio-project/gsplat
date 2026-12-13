@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from examples.tailor_teacher_state import TrainingSampler, read_teacher
+from gsplat.strategy import DefaultStrategy
+
+
+def test_prefetch_does_not_advance_consumed_cursor():
+    data = list(range(5))
+    sampler = TrainingSampler(data)
+    workers = dict(
+        num_workers=1,
+        persistent_workers=True,
+        prefetch_factor=len(data),
+        multiprocessing_context="spawn",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        loader = DataLoader(data, sampler=sampler, **workers)
+        batches = iter(loader)
+        first = next(batches).item()
+        saved = sampler.state_dict(1)
+        assert saved["permutation"][0] == first
+        assert saved["consumed"] == 1
+        assert [item.item() for item in batches] == saved["permutation"][1:]
+        assert sampler.state_dict(5)["consumed"] == 5
+        epoch2 = [item.item() for item in loader]
+        assert sampler.state_dict(6)["consumed"] == 1
+
+        # Saving a teacher must preserve the ordinary shuffle stream.
+        torch.random.default_generator.manual_seed(42)
+        stock = DataLoader(data, shuffle=True, **workers)
+        assert [item.item() for item in stock] == saved["permutation"]
+        assert [item.item() for item in stock] == epoch2
+
+
+@dataclass
+class _Config:
+    strategy: DefaultStrategy
+    max_steps: int = 4
+    sh_degree: int = 1
+    sh_degree_interval: int = 2
+    near_plane: float = 0.01
+    far_plane: float = 100.0
+    save_teacher: bool = True
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    import tailor
+
+    names = ["left", "right", "above"]
+    paths = [tmp_path / name for name in names]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    trainset = TensorDataset(torch.arange(3))
+    trainset.indices = [2, 0, 1]
+    trainset.split = "train"
+    trainset.patch_size = None
+    trainset.parser = SimpleNamespace(
+        image_names=names,
+        image_paths=paths,
+        camera_ids=[0] * 3,
+        camtoworlds=np.tile(np.eye(4), (3, 1, 1)),
+        Ks_dict={0: np.eye(3)},
+        params_dict={0: np.array([])},
+        mask_dict={0: None},
+        roi_undist_dict={0: (0, 0, 8, 6)},
+        points=np.arange(12).reshape(4, 3),
+        points_rgb=np.zeros((4, 3)),
+        point_indices={name: [0, 1] for name in names},
+    )
+    cfg = _Config(DefaultStrategy())
+    helper = tailor.Tailor(cfg, trainset)
+    cfg.strategy = helper.strategy
+    splats = torch.nn.ParameterDict(
+        dict(
+            means=torch.arange(12).float().reshape(4, 3),
+            scales=torch.zeros(4, 3),
+            quats=torch.ones(4, 4),
+            opacities=torch.zeros(4),
+            sh0=torch.zeros(4, 1, 3),
+            shN=torch.zeros(4, 3, 3),
+        )
+    )
+    opts = {
+        k: torch.optim.Adam([{"params": [p], "name": k}], lr=np.float64(0.01))
+        for k, p in splats.items()
+    }
+    runner = SimpleNamespace(
+        cfg=cfg,
+        splats=splats,
+        optimizers=opts,
+        strategy_state=cfg.strategy.initialize_state(),
+        ckpt_dir=tmp_path,
+        scene=None,
+        trainset=trainset,
+    )
+    scores = torch.tensor([0.0, 0.5, 0.0, 0.2], dtype=torch.float64)
+    monkeypatch.setattr(tailor, "score_teacher", lambda *args, **kwargs: scores)
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.9)
+    # The three training images take us exactly to selection at update 3.
+    for _ in DataLoader(trainset, sampler=helper.teacher_writer.sampler):
+        for name, opt in opts.items():
+            p = splats[name]
+            p.grad = torch.arange(p.numel()).view_as(p).float()
+            opt.step()
+            opt.zero_grad()
+        scheduler.step()
+    helper.select(runner, 1, [scheduler])
+    return runner
+
+
+def test_teacher_preserves_rows_before_selection(run):
+    path = run.ckpt_dir / "teacher.pt"
+    assert list(run.ckpt_dir.glob("*.pt")) == [path]
+    teacher = read_teacher(path, trainset=run.trainset, cfg=run.cfg)
+    assert teacher["completed"] == teacher["schedulers"][0]["last_epoch"] == 3
+    assert teacher["sh_degree"] == 1
+    assert teacher["scores"].tolist() == [0, 0.5, 0, 0.2]
+    assert teacher["sampler"]["consumed"] == 3
+    for name, param in teacher["splats"].items():
+        survivor = run.splats[name]
+        assert torch.equal(survivor, param[[1, 3]])
+        before = teacher["optimizers"][name]["state"][0]
+        after = run.optimizers[name].state[survivor]
+        assert before["step"] == after["step"] == 3
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(after[key], before[key][[1, 3]])
+    assert teacher["rng"]["python"] == random.getstate()
+    assert teacher["rng"]["numpy"][1] == np.random.get_state()[1].tolist()
+    assert torch.equal(teacher["rng"]["torch"], torch.get_rng_state())
+
+
+def test_wrong_inputs_and_incomplete_files(run):
+    path = run.ckpt_dir / "teacher.pt"
+    run.trainset.indices.reverse()
+    with pytest.raises(ValueError, match="split"):
+        read_teacher(path, trainset=run.trainset)
+    run.trainset.indices.reverse()
+    run.trainset.parser.image_paths[0].write_bytes(b"changed")
+    with pytest.raises(ValueError, match="COLMAP data"):
+        read_teacher(path, trainset=run.trainset)
+    run.cfg.near_plane = 0.5
+    with pytest.raises(ValueError, match="configuration"):
+        read_teacher(path, cfg=run.cfg)
+    damaged = run.ckpt_dir / "damaged.pt"
+    state = read_teacher(path)
+    moments = state["optimizers"]["means"]["state"][0]
+    moments["exp_avg"] = moments["exp_avg"][:-1]
+    torch.save(state, damaged)
+    with pytest.raises(ValueError, match="Adam moments"):
+        read_teacher(damaged)
+    state = read_teacher(path)
+    state["scores"] = state["scores"][:-1]
+    torch.save(state, damaged)
+    with pytest.raises(ValueError, match="teacher row"):
+        read_teacher(damaged)
+    state = read_teacher(path)
+    state["version"] += 1
+    torch.save(state, damaged)
+    with pytest.raises(ValueError, match="version"):
+        read_teacher(damaged)
+    damaged.write_bytes(path.read_bytes()[:32])
+    with pytest.raises(ValueError, match="Incomplete"):
+        read_teacher(damaged)
+
+
+def test_interrupted_write_preserves_previous_file(tmp_path, monkeypatch):
+    from examples.tailor_teacher_state import _atomic_save
+
+    path = tmp_path / "teacher.pt"
+    path.write_bytes(b"previous")
+
+    def interrupt(state, f):
+        f.write(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(torch, "save", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _atomic_save({}, path)
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]

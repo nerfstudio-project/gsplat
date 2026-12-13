@@ -62,6 +62,12 @@ class Tailor:
     """Keep fixed cameras and coverage weights outside the per-row strategy state."""
 
     def __init__(self, cfg: Config, trainset: Dataset) -> None:
+        self.teacher_writer = None
+        if getattr(cfg, "save_teacher", False):
+            from tailor_teacher_state import TeacherWriter
+
+            self.teacher_writer = TeacherWriter(trainset)
+
         parser = trainset.parser
         observations = training_observations(trainset)
         coverage = compute_coverage(parser.points, observations)
@@ -89,12 +95,12 @@ class Tailor:
         )
         print(f"[Tailor] Exploration cap {coverage.exploration_cap} Gaussians")
 
-    def select(self, runner: Runner, sh_degree: int) -> None:
+    def select(self, runner: Runner, sh_degree: int, schedulers=()) -> None:
         """Score the live teacher at the SH degree used for this update."""
         splats = runner.splats
 
         def score() -> torch.Tensor:
-            return score_teacher(
+            scores = score_teacher(
                 self.views,
                 self.weights,
                 means=splats["means"],
@@ -106,6 +112,9 @@ class Tailor:
                 near_plane=runner.cfg.near_plane,
                 far_plane=runner.cfg.far_plane,
             )
+            if self.teacher_writer:
+                self.teacher_writer.save(runner, schedulers, sh_degree, scores)
+            return scores
 
         strategy = self.strategy
         strategy.step_post_backward(
