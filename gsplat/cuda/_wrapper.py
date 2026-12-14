@@ -57,6 +57,11 @@ def _make_lazy_cuda_func(name: str) -> Callable:
 
         if _C is not None:
             _ensure_autograd_registrations()
+        if name.endswith("_bwd"):
+            args = tuple(
+                a.contiguous() if isinstance(a, Tensor) and not a.is_contiguous() else a
+                for a in args
+            )
         return getattr(torch.ops.gsplat, name)(*args, **kwargs)
 
     return call_cuda
