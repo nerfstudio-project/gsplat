@@ -5,6 +5,8 @@ import math
 import pytest
 import torch
 
+from gsplat import rasterization
+from gsplat.contrib.tailor.growth import track_statistics
 from gsplat.contrib.tailor.strategy import TailorStrategy
 from gsplat.scene import GaussianScene
 
@@ -206,3 +208,81 @@ def test_no_event_before_selection_or_refine_stop(max_steps, refine_stop, caplog
     for index in range(max_steps):
         step(index, [1, 1])
     assert scene.num_gaussians() == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("tile_size", [4, 16])
+def test_opacity_statistics_match_per_pixel_backward(tile_size):
+    means = torch.tensor([[0.0, 0, 2], [0, 0, 2.5], [0, 0, 3]], device="cuda")
+    view = torch.eye(4, device="cuda")[None]
+    sh = means.new_tensor([[1.0, 0, 1], [0, 1, 0], [-1, 1, 1]])[:, None]
+    opacity = means.new_tensor([0.999, 0.5, 0.65], requires_grad=True)
+    rgb, _, info = rasterization(
+        means=means,
+        quats=means.new_tensor([[1, 0, 0, 0]]).repeat(3, 1),
+        scales=torch.full_like(means, 0.5),
+        opacities=opacity,
+        colors=sh,
+        viewmats=view,
+        Ks=means.new_tensor([[[6, 0, 2.5], [0, 6, 1.5], [0, 0, 1]]]),
+        width=5,
+        height=3,
+        sh_degree=0,
+        packed=False,
+        tile_size=tile_size,
+    )
+    mask = torch.ones_like(rgb[..., 0], dtype=torch.bool)
+    mask[0, 0, 0] = False
+    grad = torch.linspace(-1, 1, rgb.numel(), device="cuda").view_as(rgb)
+    expected = torch.stack(
+        [
+            torch.autograd.grad(pixel, opacity, g, retain_graph=True)[0]
+            for pixel, g in zip(rgb[mask], grad[mask])
+        ]
+    )
+    # The saturated center pixel hits the first Gaussian with zero derivative.
+    assert (expected[:, 0] == 0).sum() == 1
+    state = {"stats": None}
+    params = dict(means=means, sh0=sh, shN=sh[:, :0])
+    info.update(rgb=rgb, camtoworlds=view, sh_degree=0, masks=mask)
+    track_statistics(params, state, info)
+    rgb.backward(grad * mask[..., None])
+    count, total, squared, sensitivity = state["stats"].unbind(-1)
+    assert count.tolist() == [14, 14, 14]
+    torch.testing.assert_close(total, expected.sum(0), atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(squared, expected.square().sum(0), atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(opacity.grad, total, atol=1e-5, rtol=1e-4)
+    assert torch.all(sensitivity > 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pruning_sensitivity_accumulates_even_at_zero_loss():
+    # Two gray layers on black, both centered on the only pixel. Each layer
+    # has RGB sum 1.5. Their derivatives are 1.5*(1-back) and 1.5*(1-front).
+    means = torch.tensor([[0.0, 0, 2], [0, 0, 3]], device="cuda")
+    view = torch.eye(4, device="cuda")[None]
+    sh = means.new_zeros((2, 1, 3))
+    opacity = means.new_tensor([0.5, 0.25], requires_grad=True)
+    state = {"stats": None}
+    for _ in range(2):
+        rgb, _, info = rasterization(
+            means=means,
+            quats=means.new_tensor([[1, 0, 0, 0]]).repeat(2, 1),
+            scales=torch.full_like(means, 0.5),
+            opacities=opacity,
+            colors=sh,
+            viewmats=view,
+            Ks=means.new_tensor([[[6, 0, 0.5], [0, 6, 0.5], [0, 0, 1]]]),
+            width=1,
+            height=1,
+            sh_degree=0,
+            packed=False,
+        )
+        info.update(rgb=rgb, camtoworlds=view, sh_degree=0)
+        params = dict(means=means, sh0=sh, shN=sh[:, :0])
+        track_statistics(params, state, info)
+        rgb.backward(torch.zeros_like(rgb))
+    expected = means.new_tensor(
+        [[1, 0, 0, (0.5 * 1.5 * 0.75) ** 2], [1, 0, 0, (0.25 * 1.5 * 0.5) ** 2]]
+    )
+    torch.testing.assert_close(state["stats"], 2 * expected)
