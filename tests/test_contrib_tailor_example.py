@@ -29,6 +29,12 @@ def test_incompatible_training_options_fail_before_data_loading(example):
     cfg.ckpt = ["model.pt"]
     with pytest.raises(ValueError, match="--ckpt"):
         example.validate_tailor(cfg, world_size=1)
+    cfg.ckpt = None
+    cfg.compression = "png"
+    cfg.max_steps = 30_000
+    cfg.eval_steps = [7_000, 30_000]
+    with pytest.raises(ValueError, match="--compression png"):
+        example.validate_tailor(cfg, world_size=1)
 
 
 @pytest.fixture

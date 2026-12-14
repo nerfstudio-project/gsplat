@@ -29,6 +29,13 @@ def validate_tailor(cfg: Config, world_size: int) -> None:
         raise ValueError(
             "Tailor requires one GPU. Use CUDA_VISIBLE_DEVICES=0 and --backend cuda."
         )
+    if cfg.compression is not None and any(
+        0 < step < cfg.max_steps for step in cfg.eval_steps
+    ):
+        raise ValueError(
+            "PNG compression can change Gaussian rows during Tailor training. "
+            "Use --compression png with --ckpt after training."
+        )
     if cfg.data_type != "colmap" or cfg.init_type != "sfm":
         raise ValueError("Tailor requires --data-type colmap and --init-type sfm.")
     if cfg.sh_degree_interval <= 0:
