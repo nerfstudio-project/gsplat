@@ -102,8 +102,12 @@ class Tailor:
             )
 
         # Config.adjust_steps has already scaled the default strategy's clocks.
+        settings = asdict(cfg.strategy)
+        if cfg.strategy.grow_scale3d == DefaultStrategy.grow_scale3d:
+            # Let Tailor use its own split threshold.
+            del settings["grow_scale3d"]
         self.strategy = TailorStrategy(
-            **asdict(cfg.strategy),
+            **settings,
             initial_count=len(parser.points),
             exploration_cap=coverage.exploration_cap,
             max_steps=cfg.max_steps,

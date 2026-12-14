@@ -78,6 +78,8 @@ class TailorStrategy(DefaultStrategy):
     exploration_cap: int
     max_steps: int
     lambda_scale: float = 1.0
+    # TailorGS splits parents larger than 0.1% of the scene scale.
+    grow_scale3d: float = 0.001
 
     def __post_init__(self) -> None:
         _validate_lambda_scale(self.lambda_scale)

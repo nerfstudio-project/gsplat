@@ -31,7 +31,8 @@ def test_incompatible_training_options_fail_before_data_loading(example):
         example.validate_tailor(cfg, world_size=1)
 
 
-def test_score_training_views_with_live_splats(example, monkeypatch, capsys):
+@pytest.fixture
+def trainset():
     mask = np.ones((6, 8), dtype=bool)
     mask[0] = False
     poses = np.tile(np.eye(4), (3, 1, 1))
@@ -46,9 +47,22 @@ def test_score_training_views_with_live_splats(example, monkeypatch, capsys):
         points=np.array([[0, 0, 1], [0, 1, 2]]),
         point_indices={"held": [1], "train": [0]},
     )
-    trainset = SimpleNamespace(
+    return SimpleNamespace(
         parser=parser, indices=[2, 1], split="train", patch_size=None
     )
+
+
+def test_tailor_split_threshold(example, trainset):
+    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=30_000)
+    assert example.Tailor(cfg, trainset).strategy.grow_scale3d == 0.001
+    assert cfg.strategy.grow_scale3d == 0.01
+
+    cfg.strategy.grow_scale3d = 0.003
+    assert example.Tailor(cfg, trainset).strategy.grow_scale3d == 0.003
+
+
+def test_score_training_views_with_live_splats(example, trainset, monkeypatch, capsys):
+    parser = trainset.parser
     cfg = SimpleNamespace(
         strategy=DefaultStrategy(refine_start_iter=1, refine_every=3, reset_every=7),
         max_steps=12,
@@ -70,7 +84,7 @@ def test_score_training_views_with_live_splats(example, monkeypatch, capsys):
         assert (view.width, view.height) == (8, 6)
         assert view.viewmat[0, 3] == -2
         assert view.K.diag().tolist() == [8, 9, 1]
-        assert torch.equal(view.mask, torch.from_numpy(mask))
+        assert torch.equal(view.mask, torch.from_numpy(parser.mask_dict[2]))
         assert views["empty"].mask is None
         assert kwargs["sh_degree"] == 1
         assert kwargs["near_plane"] == 0.1 and kwargs["far_plane"] == 42.0

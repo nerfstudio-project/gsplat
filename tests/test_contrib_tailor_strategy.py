@@ -15,7 +15,7 @@ def _setup(strategy, device="cpu"):
     splats = torch.nn.ParameterDict(
         {
             "means": rows.float()[:, None].repeat(1, 3),
-            "scales": torch.full((n, 3), 0.001, device=device).log(),
+            "scales": torch.full((n, 3), 0.0005, device=device).log(),
             "quats": torch.tensor([[1.0, 0, 0, 0]], device=device).repeat(n, 1),
             "opacities": torch.zeros(n, device=device),
         }
@@ -78,7 +78,8 @@ def test_duplicate_split_and_prune_preserve_survivors_and_adam(device, caplog):
     scene, optimizers, state, step = _setup(strategy, device)
     params = scene.splats
     with torch.no_grad():
-        params["scales"][1] = math.log(0.02)
+        # Only one axis exceeds Tailor's threshold, below gsplat's default.
+        params["scales"][1, 0] = math.log(0.005)
         params["opacities"][3] = -10
     moments = {
         name: {
