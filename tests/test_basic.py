@@ -5219,6 +5219,140 @@ def test_parallel_batch_fwd_only_omits_debug_metadata():
     torch.testing.assert_close(render_colors, exact_colors, rtol=3e-3, atol=1e-3)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT support isn't built in")
+def test_rasterize_eval3d_fwd_batch_state_exceeds_int32_max():
+    """Regression test for #1101: fwd_batch_state exceeding INT32_MAX elements.
+
+    Both ParallelBatch (fwd + bwd) and MixedBatch (bwd) address fwd_batch_state
+    through FwdBatchSlotView. Verify 64-bit slot offsets work cleanly past
+    INT32_MAX and that ParallelBatch matches MixedBatch on tail tiles whose
+    element offsets strictly exceed 2**31 - 1.
+    """
+    from gsplat.cuda._wrapper import rasterize_to_pixels_eval3d
+
+    free_mem, _ = torch.cuda.mem_get_info()
+    if free_mem < 14 * 1024**3:
+        pytest.skip(
+            f"Requires >=14 GiB free VRAM to test >INT32_MAX fwd_batch_state "
+            f"(available: {free_mem / 1024**3:.1f} GiB)"
+        )
+
+    # C=8 cameras, 2048x2048, tile_size=16 -> 131,072 tiles total.
+    # 257 isects/tile -> 2 batches/tile -> total_batches = 262,144.
+    # D=32 -> state_dim = 33 -> fwd_batch_state has 2,214,592,512 elements (> INT32_MAX).
+    C = 8
+    tile_size = 16
+    tile_h = tile_w = 128
+    height, width = tile_h * tile_size, tile_w * tile_size
+    num_tiles = C * tile_h * tile_w
+    isects_per_tile = 257
+    N = 4
+    D = 32
+
+    torch.manual_seed(42)
+    # Place Gaussians along the bottom-right corner ray of the image so the very
+    # last tiles of camera C-1 (whose fwd_batch_state slots lie strictly past
+    # INT32_MAX) produce non-zero renders and non-zero gradients.
+    base_means = torch.tensor(
+        [[4.064, 4.064, 2.0], [4.05, 4.05, 2.1], [0.0, 0.0, 2.0], [0.05, 0.05, 2.2]],
+        device=device,
+        dtype=torch.float32,
+    )
+    base_quats = torch.tensor(
+        [[1.0, 0.0, 0.0, 0.0]] * N, device=device, dtype=torch.float32
+    )
+    base_scales = torch.full((N, 3), 0.3, device=device, dtype=torch.float32)
+    base_colors = torch.rand((C, N, D), device=device, dtype=torch.float32)
+    base_opacities = torch.full((C, N), 0.02, device=device, dtype=torch.float32)
+    viewmats = (
+        torch.eye(4, device=device, dtype=torch.float32).unsqueeze(0).repeat(C, 1, 1)
+    )
+    Ks = (
+        torch.tensor(
+            [[500.0, 0.0, width / 2.0], [0.0, 500.0, height / 2.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=torch.float32,
+        )
+        .unsqueeze(0)
+        .repeat(C, 1, 1)
+    )
+
+    isect_offsets = (
+        torch.arange(num_tiles, device=device, dtype=torch.int64) * isects_per_tile
+    ).reshape(C, tile_h, tile_w)
+    tiles_per_cam = tile_h * tile_w
+    cam_ids = torch.arange(C, device=device, dtype=torch.int32).repeat_interleave(
+        tiles_per_cam * isects_per_tile
+    )
+    local_ids = (
+        torch.arange(num_tiles * isects_per_tile, device=device, dtype=torch.int32) % N
+    )
+    flatten_ids = (cam_ids * N + local_ids).contiguous()
+
+    results = {}
+    for name, cfg in (
+        ("parallel_batch", gsplat.RendererConfig_ParallelBatch()),
+        ("mixed_batch", gsplat.RendererConfig_MixedBatch()),
+    ):
+        means = base_means.clone().detach().requires_grad_(True)
+        quats = base_quats.clone().detach().requires_grad_(True)
+        scales = base_scales.clone().detach().requires_grad_(True)
+        colors = base_colors.clone().detach().requires_grad_(True)
+        opacities = base_opacities.clone().detach().requires_grad_(True)
+
+        renders, alphas = rasterize_to_pixels_eval3d(
+            means=means,
+            quats=quats,
+            scales=scales,
+            colors=colors,
+            opacities=opacities,
+            viewmats=viewmats,
+            Ks=Ks,
+            image_width=width,
+            image_height=height,
+            tile_size=tile_size,
+            isect_offsets=isect_offsets,
+            flatten_ids=flatten_ids,
+            renderer_config=cfg,
+        )
+        # Backpropagate strictly from the bottom-right tile of camera C-1
+        # (slot 262,143 -> offset 2,214,584,064 > INT32_MAX).
+        tail_render = renders[-1, -tile_size:, -tile_size:]
+        tail_alpha = alphas[-1, -tile_size:, -tile_size:]
+        loss = tail_render.sum() + tail_alpha.sum()
+        loss.backward()
+
+        assert torch.isfinite(tail_render).all()
+        assert torch.isfinite(tail_alpha).all()
+        assert tail_render.max().item() > 0.0
+        assert tail_alpha.max().item() > 0.0
+        for grad in (means.grad, quats.grad, scales.grad, colors.grad, opacities.grad):
+            assert grad is not None and torch.isfinite(grad).all()
+        assert colors.grad[-1].abs().max().item() > 0.0
+
+        results[name] = {
+            "tail_render": tail_render.detach().cpu(),
+            "tail_alpha": tail_alpha.detach().cpu(),
+            "means_grad": means.grad.detach().cpu(),
+            "quats_grad": quats.grad.detach().cpu(),
+            "scales_grad": scales.grad.detach().cpu(),
+            "colors_grad_last": colors.grad[-1].detach().cpu(),
+            "opacities_grad_last": opacities.grad[-1].detach().cpu(),
+        }
+        del renders, alphas, tail_render, tail_alpha, loss
+        del means, quats, scales, colors, opacities
+        torch.cuda.empty_cache()
+
+    for key in results["parallel_batch"]:
+        torch.testing.assert_close(
+            results["parallel_batch"][key],
+            results["mixed_batch"][key],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+
 @pytest.fixture
 def _ghost_lobe_scene():
     """Single needle gaussian + 32x32 pinhole camera at the origin."""
