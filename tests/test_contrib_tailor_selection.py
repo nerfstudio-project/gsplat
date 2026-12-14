@@ -63,13 +63,9 @@ def test_selection_requires_one_score_per_row_and_preserves_all_kept(steps, boun
     assert strategy.teacher_count == strategy.retained_count == 2
 
 
-def _training_rows(scene, opts, state):
+def _training_rows(scene, opts):
     """Collect row-aligned tensors for comparison across selection."""
-    rows = {
-        "parent": scene.signal["parent"],
-        "grad2d": state["grad2d"],
-        "count": state["count"],
-    }
+    rows = {"parent": scene.signal["parent"]}
     for name, param in scene.splats.items():
         opt = opts[name]
         assert opt.param_groups[0]["params"][0] is param
@@ -87,9 +83,7 @@ def test_select_after_update_then_refine_and_export(device):
         initial_count=5,
         exploration_cap=12,
         max_steps=8,
-        refine_start_iter=0,
-        refine_every=3,
-        reset_every=5,
+        steps_per_epoch=5,
         lambda_scale=4,
     )
     rows = torch.arange(5, device=device)
@@ -108,17 +102,17 @@ def test_select_after_update_then_refine_and_export(device):
     opts = {k: torch.optim.Adam([p], lr=0.001) for k, p in params.items()}
     scheduler = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.9)
     state = strategy.initialize_state()
-    kept = [1, 3, 6]
+    kept = [1, 3, 4]
     expected = {}
 
     def score():
         assert not torch.is_grad_enabled()
         assert not expected, "Scored the teacher more than once"
         assert scheduler.last_epoch == 6
-        assert scene.signal["parent"].tolist() == [0, 1, 2, 4, 0, 1, 2, 4]
-        for key, tensor in _training_rows(scene, opts, state).items():
+        assert scene.signal["parent"].tolist() == [0, 1, 2, 3, 4]
+        for key, tensor in _training_rows(scene, opts).items():
             expected[key] = tensor[kept]
-        scores = torch.full((8,), 2e-5, device=device)
+        scores = torch.full((5,), 2e-5, device=device)
         scores[kept] = 1e-4
         return scores
 
@@ -127,21 +121,10 @@ def test_select_after_update_then_refine_and_export(device):
     def update(step):
         n = scene.num_gaussians()
         counts.append(n)
-        means2d = torch.zeros(1, n, 2, device=device, requires_grad=True)
-        info = dict(
-            means2d=means2d,
-            radii=torch.ones(1, n, 2, device=device),
-            width=2,
-            height=2,
-            n_cameras=1,
-            gaussian_ids=None,
-        )
+        info = {}
         strategy.step_pre_backward(params, opts, state, step, info)
         weights = torch.arange(1, n + 1, device=device)
-        # Step 3 duplicates four parents and prunes the low-opacity original.
-        visible = scene.signal["parent"] != 3
-        loss = (means2d[0, :, 0] * weights * visible).sum()
-        loss += sum((p.reshape(n, -1).sum(1) * weights).sum() for p in params.values())
+        loss = sum((p.reshape(n, -1).sum(1) * weights).sum() for p in params.values())
         loss.backward()
         for opt in opts.values():
             opt.step()
@@ -157,17 +140,17 @@ def test_select_after_update_then_refine_and_export(device):
 
     for step in range(6):
         update(step)
-    torch.testing.assert_close(_training_rows(scene, opts, state), expected)
-    assert scene.signal["parent"].tolist() == [1, 4, 2]
+    torch.testing.assert_close(_training_rows(scene, opts), expected)
+    assert scene.signal["parent"].tolist() == kept
 
     survivors = params["means"]
     for step in range(6, 8):
         update(step)
-    assert counts == [5, 5, 5, 5, 8, 8, 3, 3]
+    assert counts == [5, 5, 5, 5, 5, 5, 3, 3]
     assert params["means"] is survivors
     assert not torch.equal(survivors, expected["means"])
     assert strategy.exploration_cap == 12
-    assert strategy.peak_count == 9
-    assert strategy.teacher_count == 8
+    assert strategy.peak_count == 5
+    assert strategy.teacher_count == 5
     assert strategy.retained_count == strategy.final_count == 3
     assert b"element vertex 3\n" in export_splats(**params, format="ply")

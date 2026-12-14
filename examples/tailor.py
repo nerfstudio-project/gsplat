@@ -35,8 +35,6 @@ def validate_tailor(cfg: Config, world_size: int) -> None:
         raise ValueError(
             "Increase --sh-degree-interval or --steps-scaler to keep the interval positive."
         )
-    if cfg.strategy.key_for_gradient != "means2d":
-        raise ValueError("Tailor requires --strategy.key-for-gradient means2d.")
     if cfg.batch_size != 1 or cfg.patch_size is not None:
         raise ValueError("Use --batch-size 1 and omit --patch-size for full images.")
     if cfg.camera_model != "pinhole" or cfg.pose_opt or cfg.pose_noise:
@@ -101,7 +99,6 @@ class Tailor:
                 mask=None if mask is None else torch.from_numpy(mask).bool(),
             )
 
-        # Config.adjust_steps has already scaled the default strategy's clocks.
         settings = asdict(cfg.strategy)
         if cfg.strategy.grow_scale3d == DefaultStrategy.grow_scale3d:
             # Let Tailor use its own split threshold.
@@ -111,6 +108,7 @@ class Tailor:
             initial_count=len(parser.points),
             exploration_cap=coverage.exploration_cap,
             max_steps=cfg.max_steps,
+            steps_per_epoch=len(trainset.indices),
             lambda_scale=getattr(cfg, "lambda_scale", 1.0),
         )
         print(f"[Tailor] Exploration cap {coverage.exploration_cap} Gaussians")

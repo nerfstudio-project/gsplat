@@ -73,7 +73,7 @@ def test_score_training_views_with_live_splats(example, trainset, monkeypatch, c
     strategy = tailor.strategy
     assert isinstance(strategy, TailorStrategy)
     assert strategy.selection_step == 8
-    assert strategy.refine_every == 3 and strategy.reset_every == 7
+    assert strategy.steps_per_epoch == 2
     assert strategy.initial_count == 2
     assert "[Tailor] Exploration cap" in capsys.readouterr().out
 

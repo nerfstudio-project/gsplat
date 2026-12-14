@@ -958,6 +958,13 @@ class Runner:
             # output has requires_grad=False, so densification bookkeeping (e.g.
             # DefaultStrategy's retain_grad) is both invalid and unnecessary.
             if not self._gaussians_frozen:
+                if cfg.tailor:
+                    info.update(
+                        rgb=colors,
+                        camtoworlds=camtoworlds,
+                        sh_degree=sh_degree_to_use,
+                        masks=masks,
+                    )
                 self.cfg.strategy.step_pre_backward(
                     params=self.splats,
                     optimizers=self.optimizers,

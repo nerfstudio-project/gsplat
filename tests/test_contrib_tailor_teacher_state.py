@@ -232,6 +232,26 @@ def test_resume_selects_saved_rows_and_adam_state(run, monkeypatch, scale, rows)
         assert moments["step"] == 4
 
 
+def test_teacher_validates_adam_steps_since_decay(run):
+    path = run.ckpt_dir / "teacher.pt"
+    state = read_teacher(path)
+    # Three views per epoch. The last decay at update 6 leaves three
+    # optimizer steps at selection, while the scheduler has taken nine.
+    state["config"]["max_steps"] = state["config"]["strategy"]["max_steps"] = 12
+    state["completed"] = state["schedulers"][0]["last_epoch"] = 9
+    save_teacher(path, state)
+    read_teacher(path)
+    for opt in state["optimizers"].values():
+        opt["state"][0]["step"].fill_(9)
+    save_teacher(path, state)
+    with pytest.raises(ValueError, match="Adam moments"):
+        read_teacher(path)
+    # Older teachers used a continuous optimizer clock.
+    del state["config"]["strategy"]["steps_per_epoch"]
+    save_teacher(path, state)
+    read_teacher(path)
+
+
 def test_wrong_inputs_and_incomplete_files(run):
     path = run.ckpt_dir / "teacher.pt"
     run.trainset.indices.reverse()

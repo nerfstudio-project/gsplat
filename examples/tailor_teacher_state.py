@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch.utils.data import RandomSampler
 
+from gsplat.contrib.tailor.growth import growth_schedule
 from gsplat.contrib.tailor.teacher_state import (
     TeacherFormatError,
     load_teacher,
@@ -193,6 +194,25 @@ def _validate_training_state(state: dict) -> None:
     if state["splats"]["shN"].shape[1] != (cfg["sh_degree"] + 1) ** 2 - 1:
         raise ValueError("Inconsistent stored SH degree")
 
+    # Teachers saved before epoch-based growth never restarted Adam.
+    strategy = cfg["strategy"]
+    adam_steps = completed
+    if "steps_per_epoch" in strategy:
+        if not strategy["steps_per_epoch"] or strategy["steps_per_epoch"] != len(
+            state["data"]["train_names"]
+        ):
+            raise ValueError("Inconsistent number of steps per training epoch")
+        events = growth_schedule(
+            cfg["max_steps"],
+            strategy["steps_per_epoch"],
+            strategy["initial_count"],
+            strategy["exploration_cap"],
+        )
+        last_decay = max(
+            (step for step, event in events.items() if event.decay), default=-1
+        )
+        adam_steps -= last_decay + 1
+
     for name, param in state["splats"].items():
         opt = state["optimizers"][name]
         group = opt["param_groups"][0]
@@ -200,7 +220,7 @@ def _validate_training_state(state: dict) -> None:
             raise ValueError(f"Invalid optimizer for {name}")
         if completed:
             moments = opt["state"][group["params"][0]]
-            if moments["step"] != completed or any(
+            if moments["step"] != adam_steps or any(
                 moments[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq")
             ):
                 raise ValueError(f"Misaligned Adam moments for {name}")

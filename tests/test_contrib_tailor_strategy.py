@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from gsplat import rasterization
-from gsplat.contrib.tailor.growth import track_statistics
+from gsplat.contrib.tailor.growth import _sample_parents, growth_schedule
 from gsplat.contrib.tailor.strategy import TailorStrategy
 from gsplat.scene import GaussianScene
 
@@ -35,179 +35,129 @@ def _setup(strategy, device="cpu"):
     strategy.check_sanity(params, optimizers)
     state = strategy.initialize_state()
 
-    def step(index, gradients, radii=None):
-        # A 2x2 image makes DefaultStrategy's projected gradient scale one.
-        count = scene.num_gaussians()
-        means2d = torch.zeros(1, count, 2, device=device, requires_grad=True)
-        if radii is None:
-            radii = [1] * count
-        radii = torch.tensor(radii, device=device).view(1, count, 1)
-        info = {
-            "width": 2,
-            "height": 2,
-            "n_cameras": 1,
-            "gaussian_ids": None,
-            "means2d": means2d,
-            "radii": radii.expand(-1, -1, 2),
-        }
-        strategy.step_pre_backward(params, optimizers, state, index, info)
-        (means2d[0, :, 0] * torch.tensor(gradients, device=device)).sum().backward()
-        strategy.step_post_backward(
-            params,
-            optimizers,
-            state,
-            index,
-            info,
-            scene=scene,
-            score_fn=lambda: torch.ones(count, device=device),
-        )
-        scene.validate()
+    return scene, optimizers, state
 
-    return scene, optimizers, state, step
+
+def test_epoch_clocks_and_partial_last_epoch():
+    events = growth_schedule(60_000, 866, 100, 650)
+    growth = [s for s, e in events.items() if e.target is not None]
+    assert growth == [(i + 1) * 866 - 1 for i in range(2, 55, 2)]
+    assert events[growth[0]].target == 110
+    assert events[growth[-1]].target == 630
+    assert [s for s, e in events.items() if e.prune] == [
+        (i + 1) * 866 - 1 for i in range(10, 51, 10)
+    ]
+    assert [s for s, e in events.items() if e.decay] == [
+        (i + 1) * 866 - 1 for i in range(5, 51, 5)
+    ]
+    # Long runs cap the growth interval at five epochs.
+    events = growth_schedule(3000, 10, 50, 500)
+    assert events[109].target is not None
+    assert events[159].target is not None
+    assert events[309].prune and not events[309].decay
+    assert not growth_schedule(3, 5, 1, 100)
+
+
+def test_collect_only_on_growth_epochs(monkeypatch):
+    strategy = TailorStrategy(
+        initial_count=5, exploration_cap=10, max_steps=600, steps_per_epoch=4
+    )
+    seen = []
+    monkeypatch.setattr(
+        "gsplat.contrib.tailor.strategy.track_statistics",
+        lambda params, state, info: seen.append(info["step"]),
+    )
+    for step in range(600):
+        strategy.step_pre_backward({}, {}, {}, step, {"step": step})
+    assert seen == [4 * i + j for i in range(5, 120, 5) for j in range(4)]
+
+
+def test_sampling_uses_variance_and_opacity_without_replacement():
+    stats = torch.tensor(
+        [
+            [2, 0, 2, 0],
+            [2, 0, 2, 0],
+            [2, 2, 2, 0],
+            [0, 0, 0, 1],
+            [1, 0, float("nan"), 0],
+            [2, 0, 0, 2],
+        ]
+    )
+    logits = torch.tensor([0.75, 0.25, 0.75, 0.5, 0.5, 0.5]).logit()
+    assert _sample_parents(stats, logits, 6).tolist() == [0, 1, 2]
+    assert len(_sample_parents(stats, logits, 2).unique()) == 2
+    assert not len(_sample_parents(stats, logits, 0))
+    # Equal counts yield a 9:1:3 weight ratio for the first three rows.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(7)
+        draws = torch.cat([_sample_parents(stats, logits, 1) for _ in range(1000)])
+    freq = draws.bincount() / len(draws)
+    torch.testing.assert_close(freq, torch.tensor([9, 1, 3]) / 13, atol=0.05, rtol=0)
 
 
 @pytest.mark.parametrize(
     "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 )
-def test_duplicate_split_and_prune_preserve_survivors_and_adam(device, caplog):
-    strategy = TailorStrategy(
-        initial_count=5,
-        exploration_cap=7,
-        max_steps=4,
-        refine_start_iter=0,
-        refine_every=1,
-    )
-    scene, optimizers, state, step = _setup(strategy, device)
+def test_growth_keeps_parents_and_adam_history(device, caplog):
+    strategy = TailorStrategy(initial_count=5, exploration_cap=185, max_steps=150)
+    scene, opts, state = _setup(strategy, device)
+    state["scene_scale"] = 2.0
     params = scene.splats
     with torch.no_grad():
-        # Only one axis exceeds Tailor's threshold, below gsplat's default.
-        params["scales"][1, 0] = math.log(0.005)
-        params["opacities"][3] = -10
+        params["scales"][0, 0] = math.log(0.005)
+        params["scales"][2, 0] = math.log(0.0015)
+        params["opacities"][4] = -10
+    before = {k: p.detach().clone() for k, p in params.items()}
     moments = {
-        name: {
-            key: opt.state[params[name]][key].clone()
-            for key in ("exp_avg", "exp_avg_sq")
-        }
-        for name, opt in optimizers.items()
+        k: {key: opt.state[params[k]][key].clone() for key in ("exp_avg", "exp_avg_sq")}
+        for k, opt in opts.items()
     }
-
-    # Row 1 wins. Rows 0 and 2 tie on mean despite row 2 having twice the sum.
-    step(0, [3, 4, 3, 0, 1])
+    stats = torch.zeros(5, 4, device=device)
+    stats[[0, 2], 0] = 1
+    stats[[0, 2], 2] = 1
+    state["stats"] = stats
     with caplog.at_level(logging.INFO):
-        step(1, [0, 4, 3, 0, 1], radii=[0, 1, 1, 1, 1])
-    assert "6 of 7 rows" in caplog.text
-    assert scene.signal["parent"].tolist() == [0, 2, 4, 0, 1, 1]
-    assert params["means"][:4, 0].tolist() == [0, 2, 4, 0]
-    assert set(state) == {"count", "grad2d", "scene_scale"}
-    for key in ("count", "grad2d"):
-        assert state[key].shape == (6,)
-        assert not state[key].any()
-    for name, opt in optimizers.items():
-        param = params[name]
-        assert opt.param_groups[0]["params"][0] is param
-        assert opt.state[param]["step"] == 1
-        for key, before in moments[name].items():
-            after = opt.state[param][key]
-            assert after.shape == param.shape
-            torch.testing.assert_close(after[:3], before[[0, 2, 4]])
-            assert not after[3:].any()
-
-
-@pytest.mark.parametrize("gradient, children", [(1e-6, [0]), (0, [])])
-def test_only_observed_finite_positive_gradients_grow(gradient, children, caplog):
-    strategy = TailorStrategy(
-        initial_count=5,
-        exploration_cap=10,
-        max_steps=4,
-        refine_start_iter=0,
-        refine_every=1,
+        strategy.step_post_backward(params, opts, state, 5, {}, scene=scene)
+    assert "7 of 8 rows" in caplog.text
+    assert state["stats"] is None
+    assert scene.signal["parent"].tolist() == [0, 1, 2, 3, 4, 0, 2]
+    assert not torch.equal(params["means"][5], params["means"][0])
+    torch.testing.assert_close(
+        params["scales"][5].exp(), params["scales"][0].exp() / 1.6
     )
-    scene, _, _, step = _setup(strategy)
-    with caplog.at_level(logging.INFO):
-        step(1, [gradient, 0, float("nan"), float("inf"), 9], radii=[1, 1, 1, 1, 0])
-    assert scene.signal["parent"].tolist() == [0, 1, 2, 3, 4] + children
-    assert "underfilled growth target" in caplog.text
+    for k, param in params.items():
+        torch.testing.assert_close(param[:5], before[k])
+        torch.testing.assert_close(param[6], before[k][2])
+        assert opts[k].param_groups[0]["params"][0] is param
+        for key, value in moments[k].items():
+            actual = opts[k].state[param][key]
+            torch.testing.assert_close(actual[:5], value)
+            assert not actual[5:].any()
+    scene.validate()
 
 
-def test_projected_size_only_splits_ranked_parents():
-    strategy = TailorStrategy(
-        initial_count=2,
-        exploration_cap=3,
-        max_steps=4,
-        refine_start_iter=0,
-        refine_every=1,
-        refine_scale2d_stop_iter=2,
-        revised_opacity=True,
-    )
-    scene, _, state, step = _setup(strategy)
-    step(1, [1, 2])
-    assert scene.signal["parent"].tolist() == [0, 1, 1]
-    assert scene.splats["opacities"].sigmoid().tolist() == pytest.approx(
-        [0.5, 1 - math.sqrt(0.5), 1 - math.sqrt(0.5)]
-    )
-    assert not state["radii"].any()
-
-
-def test_targets_skip_reset_pauses_and_stop_before_selection():
-    strategy = TailorStrategy(
-        initial_count=3,
-        exploration_cap=8,
-        max_steps=12,
-        refine_start_iter=0,
-        refine_every=2,
-        reset_every=4,
-        pause_refine_after_reset=1,
-    )
-    scene, optimizers, _, step = _setup(strategy)
-    # Eligible steps 2 and 6 get floor(5/2) and 5 additional rows.
-    for index, expected in enumerate([3, 3, 5, 5, 5, 5, 8, 8, 8, 8, 8, 8]):
-        step(index, [1] * scene.num_gaussians())
-        assert scene.num_gaussians() == expected
-        if index == 4:
-            opacity = scene.splats["opacities"]
-            assert opacity.sigmoid().tolist() == pytest.approx([0.01] * 5)
-            assert not optimizers["opacities"].state[opacity]["exp_avg"].any()
-        if index == 7:
-            with torch.no_grad():
-                scene.splats["opacities"].zero_()
-    # Update 9 (step 8) creates the teacher and must skip the opacity reset.
-    assert not scene.splats["opacities"].any()
-
-
-@pytest.mark.parametrize("cap", [2, 3])
-def test_no_headroom_still_prunes_then_refills_to_initial_count(cap, caplog):
-    strategy = TailorStrategy(
-        initial_count=3,
-        exploration_cap=cap,
-        max_steps=5,
-        refine_start_iter=0,
-        refine_every=1,
-    )
-    assert ("exceeds exploration cap" in caplog.text) == (cap < 3)
-    scene, _, _, step = _setup(strategy)
+def test_prune_only_old_rows_then_decay_and_restart_adam():
+    strategy = TailorStrategy(initial_count=5, exploration_cap=5, max_steps=150)
+    scene, opts, state = _setup(strategy)
+    params = scene.splats
     with torch.no_grad():
-        scene.splats["opacities"][1] = -10
-    step(1, [2, 0, 1])
-    assert scene.signal["parent"].tolist() == [0, 2]
-    step(2, [1, 2])
-    assert scene.signal["parent"].tolist() == [0, 2, 2]
-
-
-@pytest.mark.parametrize("max_steps, refine_stop", [(4, 20), (20, 2)])
-def test_no_event_before_selection_or_refine_stop(max_steps, refine_stop, caplog):
-    strategy = TailorStrategy(
-        initial_count=2,
-        exploration_cap=4,
-        max_steps=max_steps,
-        refine_start_iter=0,
-        refine_stop_iter=refine_stop,
-        refine_every=2,
+        params["opacities"][4] = -20
+    # Grow from the two least sensitive parents, then remove their originals.
+    state["stats"] = torch.tensor(
+        [[2.0, 0, 2, 0], [2, 0, 0, 3], [2, 0, 2, 1], [2, 0, 0, 4], [2, 0, 0, 2]]
     )
-    assert "No eligible refinement events" in caplog.text
-    scene, _, _, step = _setup(strategy)
-    for index in range(max_steps):
-        step(index, [1, 1])
-    assert scene.num_gaussians() == 2
+    strategy.step_post_backward(params, opts, state, 20, {}, scene=scene)
+    assert scene.signal["parent"].tolist() == [1, 3, 4, 0, 2]
+    assert strategy.peak_count == 7
+    torch.testing.assert_close(
+        params["opacities"].sigmoid(), torch.tensor([0.25, 0.25, 1 / 128, 0.25, 0.25])
+    )
+    for name, opt in opts.items():
+        assert not opt.state
+        params[name].sum().backward()
+        opt.step()
+        assert opt.state[params[name]]["step"] == 1
+    scene.validate()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -242,10 +192,11 @@ def test_opacity_statistics_match_per_pixel_backward(tile_size):
     )
     # The saturated center pixel hits the first Gaussian with zero derivative.
     assert (expected[:, 0] == 0).sum() == 1
-    state = {"stats": None}
+    strategy = TailorStrategy(initial_count=3, exploration_cap=10, max_steps=150)
+    state = strategy.initialize_state()
     params = dict(means=means, sh0=sh, shN=sh[:, :0])
     info.update(rgb=rgb, camtoworlds=view, sh_degree=0, masks=mask)
-    track_statistics(params, state, info)
+    strategy.step_pre_backward(params, {}, state, 5, info)
     rgb.backward(grad * mask[..., None])
     count, total, squared, sensitivity = state["stats"].unbind(-1)
     assert count.tolist() == [14, 14, 14]
@@ -263,8 +214,11 @@ def test_pruning_sensitivity_accumulates_even_at_zero_loss():
     view = torch.eye(4, device="cuda")[None]
     sh = means.new_zeros((2, 1, 3))
     opacity = means.new_tensor([0.5, 0.25], requires_grad=True)
-    state = {"stats": None}
-    for _ in range(2):
+    strategy = TailorStrategy(
+        initial_count=2, exploration_cap=100, max_steps=300, steps_per_epoch=2
+    )
+    state = strategy.initialize_state()
+    for step in (10, 11):
         rgb, _, info = rasterization(
             means=means,
             quats=means.new_tensor([[1, 0, 0, 0]]).repeat(2, 1),
@@ -280,7 +234,7 @@ def test_pruning_sensitivity_accumulates_even_at_zero_loss():
         )
         info.update(rgb=rgb, camtoworlds=view, sh_degree=0)
         params = dict(means=means, sh0=sh, shN=sh[:, :0])
-        track_statistics(params, state, info)
+        strategy.step_pre_backward(params, {}, state, step, info)
         rgb.backward(torch.zeros_like(rgb))
     expected = means.new_tensor(
         [[1, 0, 0, (0.5 * 1.5 * 0.75) ** 2], [1, 0, 0, (0.25 * 1.5 * 0.5) ** 2]]

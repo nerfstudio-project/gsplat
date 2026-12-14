@@ -1,22 +1,26 @@
 # TailorGS
 
-[TailorGS](https://arxiv.org/abs/2609.31248) uses camera coverage to guess the
-number of Gaussians in a scene. It scores each Gaussian by how much the
-rendered views would change without it. After pruning low-scoring Gaussians,
-it spends the last 20% of training refining the rest.
+[TailorGS](https://arxiv.org/abs/2609.31248) estimates a Gaussian budget from
+camera coverage. During growth, it samples parents using the variance of
+each Gaussian's opacity gradients across pixels. At 80% of training, it
+scores each Gaussian by how much the rendered views would change without it,
+prunes low-scoring Gaussians and refines the rest.
 
 ## Train a scene
 
-Use a static COLMAP scene with fixed pinhole cameras and one full image per
-step. Run from `examples/` with one visible CUDA GPU and set `SCENE` to the
-directory containing `images/` and `sparse/0/`.
+Build the CUDA extension from this checkout. Use a static COLMAP scene with
+fixed pinhole cameras and one full image per step. Run from `examples/` with
+one visible CUDA GPU and set `SCENE` to the directory containing `images/`
+and `sparse/0/`.
 
 ```bash
 python simple_trainer.py default --tailor --data-dir "$SCENE" --data-factor 1 \
     --result-dir results/tailor
 ```
 
-Checkpoints go in `results/tailor/ckpts/`. Add `--save-ply` for a PLY export.
+Tailor schedules growth and opacity decay from `--max-steps` and the number
+of training views. Checkpoints go in `results/tailor/ckpts/`. Add `--save-ply`
+for a PLY export.
 
 ## Reuse a teacher
 
