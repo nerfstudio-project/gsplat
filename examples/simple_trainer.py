@@ -183,6 +183,8 @@ class Config:
     strategy: Union[DefaultStrategy, MCMCStrategy] = field(
         default_factory=DefaultStrategy
     )
+    # Use Tailor to budget growth and select Gaussians for refinement.
+    tailor: bool = False
     # Use packed mode for rasterization, this leads to less memory usage but slightly slower.
     packed: bool = False
     # Use sparse gradients for optimization. (experimental)
@@ -409,9 +411,6 @@ class Runner:
         self.ply_dir = f"{cfg.result_dir}/ply"
         os.makedirs(self.ply_dir, exist_ok=True)
 
-        # Tensorboard
-        self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
-
         # Load data: Training data should contain initial points and colors.
         if cfg.data_type == "ncore":
             if cfg.cache_images:
@@ -479,6 +478,15 @@ class Runner:
                 f"but world_size={world_size}."
             )
 
+        if cfg.tailor:
+            from tailor import Tailor
+
+            self.tailor = Tailor(cfg, self.trainset)
+            cfg.strategy = self.tailor.strategy
+
+        # Start logging only after validating the training data.
+        self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
+
         # Model
         feature_dim = 32 if cfg.app_opt else None
         self.splats, self.optimizers = create_splats_with_optimizers(
@@ -504,6 +512,8 @@ class Runner:
             world_rank=world_rank,
             world_size=world_size,
         )
+        if cfg.tailor and self.tailor.teacher is not None:
+            self.tailor.restore_splats(self.splats)
         self.scene = GaussianScene.from_splats(self.splats, id="scene")
         self.splats = self.scene.splats
         self.stage = Stage()
@@ -810,7 +820,6 @@ class Runner:
                 yaml.dump(vars(cfg), f)
 
         max_steps = cfg.max_steps
-        init_step = 0
 
         schedulers = [
             # means has a learning rate schedule, that end at 0.01 of the initial value
@@ -853,15 +862,19 @@ class Runner:
         if cfg.cache_images:
             # before the loader starts its workers, which then share the cache
             self.trainset.preload_images()
+        sampler = self.tailor.sampler if cfg.tailor else None
         trainloader = torch.utils.data.DataLoader(
             self.trainset,
             batch_size=cfg.batch_size,
-            shuffle=True,
+            shuffle=sampler is None,
+            sampler=sampler,
             num_workers=4,
             persistent_workers=True,
             pin_memory=True,
         )
         trainloader_iter = iter(trainloader)
+
+        init_step = self.tailor.start(self, schedulers) if cfg.tailor else 0
 
         # Training loop.
         global_tic = time.time()
@@ -945,6 +958,13 @@ class Runner:
             # output has requires_grad=False, so densification bookkeeping (e.g.
             # DefaultStrategy's retain_grad) is both invalid and unnecessary.
             if not self._gaussians_frozen:
+                if cfg.tailor:
+                    info.update(
+                        rgb=colors,
+                        camtoworlds=camtoworlds,
+                        sh_degree=sh_degree_to_use,
+                        masks=masks,
+                    )
                 self.cfg.strategy.step_pre_backward(
                     params=self.splats,
                     optimizers=self.optimizers,
@@ -1162,6 +1182,8 @@ class Runner:
             # Skip structural updates while Gaussians are frozen for PPISP controller distillation.
             if self._gaussians_frozen:
                 pass
+            elif cfg.tailor and step == self.tailor.strategy.selection_step:
+                self.tailor.select(self, sh_degree_to_use, schedulers)
             elif isinstance(self.cfg.strategy, DefaultStrategy):
                 self.cfg.strategy.step_post_backward(
                     params=self.splats,
@@ -1511,6 +1533,11 @@ class Runner:
 
 
 def main(local_rank: int, world_rank, world_size: int, cfg: Config):
+    if cfg.tailor:
+        from tailor import validate_tailor
+
+        validate_tailor(cfg, world_size)
+
     # Import post-processing modules based on configuration
     # These imports must be here (not in __main__) for distributed workers
     if cfg.post_processing == "bilateral_grid":
