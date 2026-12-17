@@ -125,6 +125,42 @@ def test_render_basic():
     assert ret.metadata["channels"] == "RGBT"
 
 
+@pytest.mark.parametrize("tile_size", [8, 16])
+@pytest.mark.parametrize("axis, sign", [(0, 1), (0, -1), (1, 1), (1, -1)])
+@torch.no_grad()
+def test_offscreen_center_overflows_half(tile_size, axis, sign):
+    """A distant center can still have a visible footprint inside the image."""
+    from gsplat.experimental import GaussianInferenceRenderer, GaussianInferenceScene
+
+    # f / z = 1024. Keep the projected displacement at 70,000 tile units
+    # for either tile size, while keeping the displacement / sigma ratio fixed.
+    mean = [0.0, 0.0, 0.125]
+    scale = [1 / 64, 1 / 64, 1 / 1024]
+    mean[axis] = sign * 70000 * tile_size / 1024
+    scale[axis] = 32 * tile_size
+    scene = GaussianInferenceScene.from_gaussian_tensors(
+        means=torch.tensor([mean], device=DEVICE),
+        quats=torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE),
+        scales=torch.tensor([scale], device=DEVICE),
+        opacities=torch.ones(1, device=DEVICE),
+        colors=torch.full((1, 3), 0.5, device=DEVICE),
+        sh_degree=None,
+        sh_compression="none",
+        id="offscreen",
+    )
+    K = torch.tensor([[128, 0, 64.5], [0, 128, 32.5], [0, 0, 1]], device=DEVICE)
+    with GaussianInferenceRenderer(scene, tile_size=tile_size) as renderer:
+        frame = renderer.render(
+            viewmat=torch.eye(4, device=DEVICE), K=K, width=128, height=64
+        ).frame
+
+    # At the principal point only the long axis contributes to the exponent.
+    # The projection blur is negligible compared to its variance (> 6e10).
+    alpha = math.exp(-0.5 * (mean[axis] / scale[axis]) ** 2)
+    expected = torch.tensor([0.5 * alpha] * 3 + [1 - alpha], device=DEVICE)
+    torch.testing.assert_close(frame[0, 32, 64].float(), expected, rtol=0, atol=1e-3)
+
+
 # ---------------------------------------------------------------------------
 # Repeated rendering
 # ---------------------------------------------------------------------------
