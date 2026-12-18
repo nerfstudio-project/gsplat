@@ -769,3 +769,212 @@ def test_fully_fused_projection_packed_2dgs_empty():
     assert gaussian_ids.numel() == 0
     assert means2d.shape[0] == 0
     assert int(indptr[-1].item()) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_2dgs(), reason="2DGS support wasn't built")
+@pytest.mark.parametrize(
+    "packed,with_bg",
+    [(False, False), (False, True), (True, False)],
+)
+@pytest.mark.parametrize("distloss", [False, True])
+def test_rasterization_2dgs_zero_upstream_grad_culling(
+    packed: bool,
+    with_bg: bool,
+    distloss: bool,
+):
+    """Verify 2DGS backward zero-gradient culling and block_bin_final truncation.
+
+    Covers all-zero upstream gradients across all 5 outputs (color, alpha,
+    normal, distort, median), single-output non-zero checks (ensuring none of
+    the 5 channels is erroneously culled), complementary spatial mask linearity
+    on a non-tile-multiple image, backgrounds, absgrad, and single-pixel NaN
+    propagation.
+    """
+    from gsplat.cuda._wrapper import (
+        fully_fused_projection_2dgs,
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels_2dgs,
+    )
+
+    torch.manual_seed(0)
+    N, C, H, W = 1500, 1, 67, 73
+    means = torch.randn(N, 3, device=device) * 0.6
+    quats = torch.nn.functional.normalize(torch.randn(N, 4, device=device), dim=-1)
+    scales = torch.rand(N, 3, device=device) * 0.08 + 0.015
+    opacities_all = torch.rand(C, N, device=device) * 0.8 + 0.1
+    colors_all = torch.rand(C, N, 3, device=device)
+    viewmats = torch.eye(4, device=device).unsqueeze(0).repeat(C, 1, 1)
+    viewmats[:, 2, 3] = 2.5
+    focal = 60.0
+    Ks = torch.tensor(
+        [[[focal, 0.0, W * 0.5], [0.0, focal, H * 0.5], [0.0, 0.0, 1.0]]],
+        device=device,
+    ).repeat(C, 1, 1)
+
+    tile_size = 16
+    tile_width = math.ceil(W / float(tile_size))
+    tile_height = math.ceil(H / float(tile_size))
+    with torch.no_grad():
+        if packed:
+            (
+                _batch_ids,
+                cam_ids,
+                gauss_ids,
+                _indptr,
+                radii,
+                means2d_0,
+                depths,
+                ray_transforms_0,
+                normals_0,
+            ) = fully_fused_projection_2dgs(
+                means, quats, scales, viewmats, Ks, W, H, packed=True
+            )
+            opacities_0 = opacities_all[cam_ids, gauss_ids].contiguous()
+            colors_0 = torch.cat(
+                [colors_all[cam_ids, gauss_ids], depths[..., None]], dim=-1
+            ).contiguous()
+            _, isect_ids, flatten_ids = isect_tiles(
+                means2d_0,
+                radii,
+                depths,
+                tile_size,
+                tile_width,
+                tile_height,
+                image_ids=cam_ids,
+                gaussian_ids=gauss_ids,
+                n_images=C,
+            )
+        else:
+            (
+                radii,
+                means2d_0,
+                depths,
+                ray_transforms_0,
+                normals_0,
+            ) = fully_fused_projection_2dgs(
+                means, quats, scales, viewmats, Ks, W, H, packed=False
+            )
+            opacities_0 = opacities_all.contiguous()
+            colors_0 = torch.cat([colors_all, depths[..., None]], dim=-1).contiguous()
+            _, isect_ids, flatten_ids = isect_tiles(
+                means2d_0, radii, depths, tile_size, tile_width, tile_height
+            )
+        isect_offsets = isect_offset_encode(isect_ids, C, tile_width, tile_height)
+        densify_0 = torch.zeros_like(means2d_0)
+        backgrounds_0 = torch.rand(C, 4, device=device) if with_bg else None
+
+    def run_bwd(
+        v_colors: torch.Tensor,
+        v_alphas: torch.Tensor,
+        v_normals: torch.Tensor,
+        v_distort: torch.Tensor,
+        v_median: torch.Tensor,
+    ):
+        means2d = means2d_0.clone().requires_grad_(True)
+        ray_transforms = ray_transforms_0.clone().requires_grad_(True)
+        colors = colors_0.clone().requires_grad_(True)
+        opacities = opacities_0.clone().requires_grad_(True)
+        normals = normals_0.clone().requires_grad_(True)
+        densify = densify_0.clone().requires_grad_(True)
+        backgrounds = (
+            backgrounds_0.clone().requires_grad_(True)
+            if backgrounds_0 is not None
+            else None
+        )
+        renders, alphas, r_normals, distort, median = rasterize_to_pixels_2dgs(
+            means2d,
+            ray_transforms,
+            colors,
+            opacities,
+            normals,
+            densify,
+            W,
+            H,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            packed=packed,
+            absgrad=True,
+            distloss=distloss,
+        )
+        outputs = [renders, alphas, r_normals, median]
+        grad_outputs = [v_colors, v_alphas, v_normals, v_median]
+        if distloss:
+            outputs.append(distort)
+            grad_outputs.append(v_distort)
+        torch.autograd.backward(outputs, grad_outputs)
+        grads = dict(
+            means2d=means2d.grad,
+            ray_transforms=ray_transforms.grad,
+            colors=colors.grad,
+            opacities=opacities.grad,
+            normals=normals.grad,
+            densify=densify.grad,
+        )
+        if backgrounds is not None:
+            grads["backgrounds"] = backgrounds.grad
+        return grads, means2d.absgrad
+
+    zero_c = torch.zeros((C, H, W, 4), device=device)
+    zero_a = torch.zeros((C, H, W, 1), device=device)
+    zero_n = torch.zeros((C, H, W, 3), device=device)
+    zero_d = torch.zeros((C, H, W, 1), device=device)
+    zero_m = torch.zeros((C, H, W, 1), device=device)
+
+    # 1. All-zero upstream gradients -> exact zero gradients everywhere.
+    grads_zero, abs_zero = run_bwd(zero_c, zero_a, zero_n, zero_d, zero_m)
+    for k, g in grads_zero.items():
+        assert torch.equal(g, torch.zeros_like(g)), f"expected exact zero grad for {k}"
+    assert torch.equal(abs_zero, torch.zeros_like(abs_zero))
+
+    # 2. Each individual non-color upstream gradient must NOT be culled.
+    v_a_only = torch.randn((C, H, W, 1), device=device)
+    grads_alpha, _ = run_bwd(zero_c, v_a_only, zero_n, zero_d, zero_m)
+    assert grads_alpha["opacities"].abs().sum().item() > 0.0
+
+    v_n_only = torch.randn((C, H, W, 3), device=device)
+    grads_norm, _ = run_bwd(zero_c, zero_a, v_n_only, zero_d, zero_m)
+    assert grads_norm["normals"].abs().sum().item() > 0.0
+
+    v_m_only = torch.randn((C, H, W, 1), device=device)
+    grads_med, _ = run_bwd(zero_c, zero_a, zero_n, zero_d, v_m_only)
+    assert grads_med["colors"][..., -1].abs().sum().item() > 0.0
+
+    if distloss:
+        v_d_only = torch.randn((C, H, W, 1), device=device)
+        grads_dist, _ = run_bwd(zero_c, zero_a, zero_n, v_d_only, zero_m)
+        assert grads_dist["opacities"].abs().sum().item() > 0.0
+
+    # 3. Linearity across complementary spatial masks: grad(mask) + grad(~mask) == grad(all).
+    v_c = torch.randn((C, H, W, 4), device=device)
+    v_a = torch.randn((C, H, W, 1), device=device)
+    v_n = torch.randn((C, H, W, 3), device=device)
+    v_d = torch.randn((C, H, W, 1), device=device)
+    v_m = torch.randn((C, H, W, 1), device=device)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, H, device=device),
+        torch.linspace(-1.0, 1.0, W, device=device),
+        indexing="ij",
+    )
+    mask = ((xx * xx + yy * yy) <= 0.45)[None, ..., None]
+    grads_full, _ = run_bwd(v_c, v_a, v_n, v_d, v_m)
+    grads_in, _ = run_bwd(v_c * mask, v_a * mask, v_n * mask, v_d * mask, v_m * mask)
+    grads_out, _ = run_bwd(
+        v_c * (~mask), v_a * (~mask), v_n * (~mask), v_d * (~mask), v_m * (~mask)
+    )
+    for k in grads_full:
+        torch.testing.assert_close(
+            grads_in[k] + grads_out[k],
+            grads_full[k],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+    # 4. Single-pixel NaN in an otherwise all-zero tile must propagate NaN.
+    nan_c = torch.zeros((C, H, W, 4), device=device)
+    nan_c[0, H // 2, W // 2, 1] = float("nan")
+    grads_nan, _ = run_bwd(nan_c, zero_a, zero_n, zero_d, zero_m)
+    assert torch.isnan(grads_nan["colors"]).any(), "single-pixel NaN was dropped"

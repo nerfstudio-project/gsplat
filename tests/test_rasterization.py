@@ -866,3 +866,220 @@ def test_rasterization_distributed_single_rank_matches_local(
             local_in[key].grad,
             name=f"distributed gradient mismatch for {key}",
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgs(), reason="3DGS support isn't built in")
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("tile_size", [4, 16])
+@pytest.mark.parametrize("with_bg", [False, True])
+def test_rasterization_3dgs_zero_upstream_grad_culling(
+    packed: bool,
+    tile_size: int,
+    with_bg: bool,
+):
+    """Verify backward zero-gradient culling and block_bin_final truncation.
+
+    Covers all-zero upstream gradients, alpha-only gradients, mixed masked/active
+    tiles (non-multiple-of-tile_size image), backgrounds, absgrad, and single-pixel
+    NaN propagation (ensuring NaN is never dropped by zero checks under fast-math).
+    """
+    torch.manual_seed(0)
+    N, C, H, W = 1500, 1, 67, 73
+    base = dict(
+        means=(torch.randn(N, 3, device=device) * 0.6),
+        quats=torch.nn.functional.normalize(torch.randn(N, 4, device=device), dim=-1),
+        scales=(torch.rand(N, 3, device=device) * 0.08 + 0.015),
+        opacities=(torch.rand(N, device=device) * 0.8 + 0.1),
+        colors=torch.rand(N, 3, device=device),
+    )
+    viewmats = torch.eye(4, device=device).unsqueeze(0).repeat(C, 1, 1)
+    viewmats[:, 2, 3] = 2.5
+    focal = 60.0
+    Ks = torch.tensor(
+        [[[focal, 0.0, W * 0.5], [0.0, focal, H * 0.5], [0.0, 0.0, 1.0]]],
+        device=device,
+    ).repeat(C, 1, 1)
+    backgrounds = torch.rand(C, 3, device=device) if with_bg else None
+
+    def run_bwd(v_colors: torch.Tensor, v_alphas: torch.Tensor):
+        params = {k: v.clone().requires_grad_(True) for k, v in base.items()}
+        renders, alphas, meta = gsplat.rasterization(
+            **params,
+            viewmats=viewmats,
+            Ks=Ks,
+            width=W,
+            height=H,
+            tile_size=tile_size,
+            backgrounds=backgrounds,
+            packed=packed,
+            absgrad=True,
+        )
+        torch.autograd.backward([renders, alphas], [v_colors, v_alphas])
+        return {k: p.grad for k, p in params.items()}, meta["means2d"].absgrad
+
+    # 1. All-zero upstream gradients -> exact zero gradients everywhere.
+    zero_c = torch.zeros((C, H, W, 3), device=device)
+    zero_a = torch.zeros((C, H, W, 1), device=device)
+    grads_zero, abs_zero = run_bwd(zero_c, zero_a)
+    for k, g in grads_zero.items():
+        assert torch.equal(g, torch.zeros_like(g)), f"expected exact zero grad for {k}"
+    assert torch.equal(abs_zero, torch.zeros_like(abs_zero))
+
+    # 2. Alpha-only non-zero gradient must NOT be culled when v_render_colors == 0.
+    v_a_only = torch.randn((C, H, W, 1), device=device)
+    grads_alpha, _ = run_bwd(zero_c, v_a_only)
+    assert grads_alpha["opacities"].abs().sum().item() > 0.0
+    assert grads_alpha["means"].abs().sum().item() > 0.0
+
+    # 3. Linearity across complementary spatial masks: grad(mask) + grad(~mask) == grad(all).
+    v_c = torch.randn((C, H, W, 3), device=device)
+    v_a = torch.randn((C, H, W, 1), device=device)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, H, device=device),
+        torch.linspace(-1.0, 1.0, W, device=device),
+        indexing="ij",
+    )
+    mask = ((xx * xx + yy * yy) <= 0.45)[None, ..., None]
+    grads_full, _ = run_bwd(v_c, v_a)
+    grads_in, _ = run_bwd(v_c * mask, v_a * mask)
+    grads_out, _ = run_bwd(v_c * (~mask), v_a * (~mask))
+    for k in grads_full:
+        _assert_rasterization_grad_close(
+            grads_in[k] + grads_out[k],
+            grads_full[k],
+            name=f"masked linearity mismatch for {k}",
+        )
+
+    # 4. Single-pixel NaN in an otherwise all-zero tile must propagate NaN.
+    nan_c = torch.zeros((C, H, W, 3), device=device)
+    nan_c[0, H // 2, W // 2, 1] = float("nan")
+    grads_nan, _ = run_bwd(nan_c, zero_a)
+    assert torch.isnan(grads_nan["colors"]).any(), "single-pixel NaN was dropped"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT support isn't built in")
+@pytest.mark.parametrize(
+    "renderer_config",
+    [
+        RendererConfig_MixedBatch(),
+        RendererConfig_ParallelBatch(),
+    ],
+)
+@pytest.mark.parametrize("return_normals", [False, True])
+@pytest.mark.parametrize("with_bg", [False, True])
+def test_rasterization_3dgut_zero_upstream_grad_culling(
+    renderer_config: RendererConfig,
+    return_normals: bool,
+    with_bg: bool,
+):
+    """Verify 3DGUT backward zero-gradient and per-batch bin_final culling.
+
+    Covers all-zero upstream gradients, alpha-only and normal-only gradients,
+    complementary spatial masks across multi-batch tiles (non-tile-multiple
+    resolution), backgrounds, MixedBatch and ParallelBatch paths, and
+    single-pixel NaN propagation.
+    """
+    torch.manual_seed(0)
+    N, C, H, W = 1800, 1, 67, 73
+    base = dict(
+        means=(torch.randn(N, 3, device=device) * 0.6),
+        quats=torch.nn.functional.normalize(torch.randn(N, 4, device=device), dim=-1),
+        scales=(torch.rand(N, 3, device=device) * 0.08 + 0.015),
+        opacities=(torch.rand(N, device=device) * 0.8 + 0.1),
+        colors=torch.rand(N, 3, device=device),
+    )
+    viewmats = torch.eye(4, device=device).unsqueeze(0).repeat(C, 1, 1)
+    viewmats[:, 2, 3] = 2.5
+    focal = 60.0
+    Ks = torch.tensor(
+        [[[focal, 0.0, W * 0.5], [0.0, focal, H * 0.5], [0.0, 0.0, 1.0]]],
+        device=device,
+    ).repeat(C, 1, 1)
+    backgrounds = torch.rand(C, 3, device=device) if with_bg else None
+
+    def run_bwd(
+        v_colors: torch.Tensor,
+        v_alphas: torch.Tensor,
+        v_normals: Optional[torch.Tensor] = None,
+    ):
+        params = {k: v.clone().requires_grad_(True) for k, v in base.items()}
+        renders, alphas, meta = gsplat.rasterization(
+            **params,
+            viewmats=viewmats,
+            Ks=Ks,
+            width=W,
+            height=H,
+            tile_size=8,
+            backgrounds=backgrounds,
+            packed=False,
+            with_ut=True,
+            with_eval3d=True,
+            return_normals=return_normals,
+            renderer_config=renderer_config,
+        )
+        outputs = [renders, alphas]
+        grad_outputs = [v_colors, v_alphas]
+        if return_normals:
+            assert v_normals is not None
+            outputs.append(meta["normals"])
+            grad_outputs.append(v_normals)
+        torch.autograd.backward(outputs, grad_outputs)
+        return {k: p.grad for k, p in params.items()}
+
+    zero_c = torch.zeros((C, H, W, 3), device=device)
+    zero_a = torch.zeros((C, H, W, 1), device=device)
+    zero_n = torch.zeros((C, H, W, 3), device=device) if return_normals else None
+
+    # 1. All-zero upstream gradients -> exact zero gradients everywhere.
+    grads_zero = run_bwd(zero_c, zero_a, zero_n)
+    for k, g in grads_zero.items():
+        assert torch.equal(g, torch.zeros_like(g)), f"expected exact zero grad for {k}"
+
+    # 2. Alpha-only non-zero gradient must NOT be culled.
+    v_a_only = torch.randn((C, H, W, 1), device=device)
+    grads_alpha = run_bwd(zero_c, v_a_only, zero_n)
+    assert grads_alpha["opacities"].abs().sum().item() > 0.0
+    assert grads_alpha["means"].abs().sum().item() > 0.0
+
+    # 3. Normal-only non-zero gradient must NOT be culled when return_normals=True.
+    if return_normals:
+        v_n_only = torch.randn((C, H, W, 3), device=device)
+        grads_norm = run_bwd(zero_c, zero_a, v_n_only)
+        assert grads_norm["quats"].abs().sum().item() > 0.0
+        assert grads_norm["opacities"].abs().sum().item() > 0.0
+
+    # 4. Linearity across complementary spatial masks: grad(mask) + grad(~mask) == grad(all).
+    v_c = torch.randn((C, H, W, 3), device=device)
+    v_a = torch.randn((C, H, W, 1), device=device)
+    v_n = torch.randn((C, H, W, 3), device=device) if return_normals else None
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, H, device=device),
+        torch.linspace(-1.0, 1.0, W, device=device),
+        indexing="ij",
+    )
+    mask = ((xx * xx + yy * yy) <= 0.45)[None, ..., None]
+    grads_full = run_bwd(v_c, v_a, v_n)
+    grads_in = run_bwd(
+        v_c * mask,
+        v_a * mask,
+        v_n * mask if v_n is not None else None,
+    )
+    grads_out = run_bwd(
+        v_c * (~mask),
+        v_a * (~mask),
+        v_n * (~mask) if v_n is not None else None,
+    )
+    for k in grads_full:
+        _assert_rasterization_grad_close(
+            grads_in[k] + grads_out[k],
+            grads_full[k],
+            name=f"3dgut masked linearity mismatch for {k}",
+        )
+
+    # 5. Single-pixel NaN in an otherwise all-zero tile must propagate NaN.
+    nan_c = torch.zeros((C, H, W, 3), device=device)
+    nan_c[0, H // 2, W // 2, 1] = float("nan")
+    grads_nan = run_bwd(nan_c, zero_a, zero_n)
+    assert torch.isnan(grads_nan["colors"]).any(), "single-pixel NaN was dropped"

@@ -219,6 +219,36 @@ inline __device__ void warpMax(float &val, WarpT &warp)
 {
     val = cg::reduce(warp, val, cg::greater<float>());
 }
+
+// Block-wide maximum of an int32_t across all threads in `block`, given each
+// warp's precomputed maximum `warp_val`. Reuses caller-provided shared memory
+// `scratch` (at least `(block.size() + 31) / 32` entries, e.g., `id_batch`)
+// to avoid allocating extra static shared memory. Callers must synchronize the
+// block before overwriting `scratch` when `block.size() > 32`.
+template<class BlockT>
+inline __device__ int32_t
+    blockMaxFromWarpMax(const int32_t warp_val, int32_t *__restrict__ scratch, const BlockT &block)
+{
+    const uint32_t tr        = block.thread_rank();
+    const uint32_t num_warps = (block.size() + 31u) >> 5;
+    int32_t block_val        = warp_val;
+    if(num_warps > 1u)
+    {
+        const uint32_t warp_id = tr >> 5;
+        const uint32_t lane_id = tr & 31u;
+        if(lane_id == 0u)
+        {
+            scratch[warp_id] = warp_val;
+        }
+        block.sync();
+        block_val = scratch[0];
+        for(uint32_t w = 1u; w < num_warps; ++w)
+        {
+            block_val = max(block_val, scratch[w]);
+        }
+    }
+    return block_val;
+}
 #endif
 
 ///////////////////////////////
