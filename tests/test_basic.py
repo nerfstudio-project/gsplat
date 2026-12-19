@@ -4638,6 +4638,86 @@ def small_scene():
     }
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT support isn't built in")
+@pytest.mark.parametrize(
+    "channels,use_hit_distance,return_normals",
+    [
+        pytest.param(1, True, False, id="depth-only"),
+        pytest.param(3, False, True, id="rgb-normals"),
+        # 11 geometry and opacity gradients plus one per input color channel.
+        # Hit distance replaces the last color, so these pack 32 and 33 sums.
+        pytest.param(21, False, False, id="one-full-stripe"),
+        pytest.param(23, True, True, id="one-past-stripe"),
+        pytest.param(32, False, True, id="two-stripes"),
+    ],
+)
+def test_rasterize_eval3d_parallel_batch_gradient_stripes(
+    small_scene, channels, use_hit_distance, return_normals
+):
+    from gsplat.cuda._torch_impl_eval3d import _rasterize_to_pixels_eval3d
+    from gsplat.cuda._wrapper import rasterize_to_pixels_eval3d_extra
+
+    # Shrink two axes to exercise rotation gradients while keeping the
+    # fixture's tile intersections conservative.
+    scene = small_scene
+    scales = scene["scales"] * torch.tensor([0.72, 0.88, 1.0], device=device)
+    colors = torch.linspace(
+        0.1, 0.9, scene["means"].shape[0] * channels, device=device
+    ).reshape(1, -1, channels)
+    inputs = (scene["means"], scene["quats"], scales, colors, scene["opacities"])
+    inputs = tuple(t.detach().requires_grad_() for t in inputs)
+    args = (
+        *inputs,
+        scene["viewmats"],
+        scene["Ks"],
+        scene["width"],
+        scene["height"],
+        scene["tile_size"],
+        scene["isect_offsets"],
+        scene["flatten_ids"],
+    )
+    kwargs = dict(
+        backgrounds=torch.linspace(0.2, 0.6, channels, device=device)[None],
+        use_hit_distance=use_hit_distance,
+        return_normals=return_normals,
+    )
+    rgb, alpha, _, _, normals = rasterize_to_pixels_eval3d_extra(
+        *args, **kwargs, renderer_config=gsplat.RendererConfig_ParallelBatch()
+    )
+    assert (normals is not None) == return_normals
+    outputs = (rgb, alpha, normals) if return_normals else (rgb, alpha)
+    reference = _rasterize_to_pixels_eval3d(*args, **kwargs)
+    generator = torch.Generator(device=device).manual_seed(20260803 + channels)
+    weights = tuple(
+        torch.randn(t.shape, device=device, dtype=t.dtype, generator=generator)
+        for t in outputs
+    )
+    actual = torch.autograd.grad(outputs, inputs, weights)
+    expected = torch.autograd.grad(reference, inputs, weights)
+
+    # Each color must receive gradients except the slot replaced by depth.
+    for color_grad in (actual[3], expected[3]):
+        if use_hit_distance:
+            assert torch.count_nonzero(color_grad[..., -1]) == 0
+            color_grad = color_grad[..., :-1]
+        assert torch.all(color_grad.abs().sum(dim=(0, 1)) > 0)
+
+    names = ("means", "quats", "scales", "colors", "opacities")
+    for name, grad, ref_grad in zip(names, actual, expected):
+        assert_grad_reference_close(
+            grad,
+            ref_grad,
+            atol=2e-3 if name in ("means", "scales") else 2e-4,
+            rtol=0.04,
+            max_rel_l2=0.03,
+            max_rel_l1=0.03,
+            min_cosine=0.999,
+            max_signed_bias=0.03,
+            msg=f"parallel batch {name} gradient",
+        )
+
+
 class InputGrad(Enum):
     REQ_GRAD = "req_grad"
     NO_GRAD = "no_grad"

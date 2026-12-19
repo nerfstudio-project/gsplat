@@ -27,6 +27,12 @@
 #    include <ATen/cuda/cub.h>
 #    include <c10/cuda/CUDAStream.h>
 #    include <cooperative_groups.h>
+#    if !defined(USE_ROCM)
+#        include <cub/version.cuh>
+#        if CUB_VERSION >= 300400
+#            include <cub/warp/warp_reduce_batched.cuh>
+#        endif
+#    endif
 #    include <cstdint>
 #    include <cuda/std/optional>
 
@@ -580,8 +586,10 @@ __global__ void rasterize_gradient_bwd_kernel(
     vec4 *quat_batch        = reinterpret_cast<vec4 *>(&scale_batch[block_size]);
     float *rgbs_batch       = (float *)&quat_batch[block_size];
 
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-    const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
+    constexpr uint32_t kRgbWriteCount = UseHitDistance ? CDIM - 1u : CDIM;
+    constexpr int kWarpSize           = 32;
+    auto warp                         = cg::tiled_partition<kWarpSize>(block);
+    const int32_t warp_bin_final      = cg::reduce(warp, bin_final, cg::greater<int>());
 
     // ---- Batch walk: this CTA owns one front-aligned depth batch ----
     {
@@ -732,8 +740,8 @@ __global__ void rasterize_gradient_bwd_kernel(
             if(valid)
             {
                 // compute the current T for this gaussian
-                float ra                           = 1.0f / fmaxf(MIN_ONE_MINUS_ALPHA, 1.0f - alpha);
-                T                                 *= ra;
+                float ra         = 1.0f / fmaxf(MIN_ONE_MINUS_ALPHA, 1.0f - alpha);
+                T               *= ra;
                 // Per-Gaussian color VJP: v_rgb_local[k] = fac * v_render_c[k].
                 //
                 // Last-channel special case when UseHitDistance is on:
@@ -746,8 +754,7 @@ __global__ void rasterize_gradient_bwd_kernel(
                 // - The hit_distance VJP below pulls the depth-channel
                 //   gradient straight from v_render_c[CDIM-1], not from this
                 //   slot.
-                const float fac                    = alpha * T;
-                constexpr uint32_t kRgbWriteCount  = UseHitDistance ? CDIM - 1u : CDIM;
+                const float fac  = alpha * T;
 #    pragma unroll
                 for(uint32_t k = 0; k < kRgbWriteCount; ++k)
                 {
@@ -899,6 +906,75 @@ __global__ void rasterize_gradient_bwd_kernel(
                     normal_accum_dot += normal_render_dot * fac;
                 }
             }
+#    if !defined(USE_ROCM) && CUB_VERSION >= 300400
+            // Reduce independent per-Gaussian gradients together. Keep the
+            // scalar and wide specializations on the existing warpSum path.
+            if constexpr(CDIM > 1 && CDIM <= 32)
+            {
+                constexpr int kMean    = 0;
+                constexpr int kScale   = kMean + 3;
+                constexpr int kQuat    = kScale + 3;
+                constexpr int kOpacity = kQuat + 4;
+                constexpr int kColor   = kOpacity + 1;
+                constexpr int kCount   = kColor + kRgbWriteCount;
+                constexpr int kStripes = (kCount + kWarpSize - 1) / kWarpSize;
+                float gradients[kCount];
+                gradients[kMean]      = v_mean_local.x;
+                gradients[kMean + 1]  = v_mean_local.y;
+                gradients[kMean + 2]  = v_mean_local.z;
+                gradients[kScale]     = v_scale_local.x;
+                gradients[kScale + 1] = v_scale_local.y;
+                gradients[kScale + 2] = v_scale_local.z;
+                gradients[kQuat]      = v_quat_local.x;
+                gradients[kQuat + 1]  = v_quat_local.y;
+                gradients[kQuat + 2]  = v_quat_local.z;
+                gradients[kQuat + 3]  = v_quat_local.w;
+                gradients[kOpacity]   = v_opacity_local;
+#        pragma unroll
+                for(uint32_t k = 0; k < kRgbWriteCount; ++k)
+                {
+                    gradients[kColor + k] = v_rgb_local[k];
+                }
+
+                using Reduce = cub::WarpReduceBatched<float, kCount, kWarpSize>;
+                typename Reduce::TempStorage storage;
+                static_assert(sizeof(storage) <= sizeof(cub::NullType), "expected register-only warp reduction");
+                float sums[kStripes];
+                Reduce(storage).SumToStriped(gradients, sums);
+
+                // A lane owns the same component in each stripe. Geometry
+                // is shared across cameras, colors and opacity are per view.
+                const int32_t isect_id = id_batch[t];
+                const int32_t g        = (isect_id / (C * N)) * N + isect_id % N;
+                const int lane         = warp.thread_rank();
+#        pragma unroll
+                for(int stripe = 0; stripe < kStripes; ++stripe)
+                {
+                    const int entry = lane + stripe * kWarpSize;
+                    if(entry < kScale)
+                    {
+                        gpuAtomicAdd(reinterpret_cast<float *>(v_means + g) + entry, sums[stripe]);
+                    }
+                    else if(entry < kQuat)
+                    {
+                        gpuAtomicAdd(reinterpret_cast<float *>(v_scales + g) + (entry - kScale), sums[stripe]);
+                    }
+                    else if(entry < kOpacity)
+                    {
+                        gpuAtomicAdd(reinterpret_cast<float *>(v_quats + g) + (entry - kQuat), sums[stripe]);
+                    }
+                    else if(entry == kOpacity)
+                    {
+                        gpuAtomicAdd(v_opacities + isect_id, sums[stripe]);
+                    }
+                    else if(entry < kCount)
+                    {
+                        gpuAtomicAdd(v_colors + CDIM * isect_id + (entry - kColor), sums[stripe]);
+                    }
+                }
+                continue;
+            }
+#    endif
             warpSum<CDIM>(v_rgb_local, warp);
             warpSum(v_mean_local, warp);
             warpSum(v_scale_local, warp);
