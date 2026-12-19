@@ -115,27 +115,14 @@ jobs:
       - *step-checkout
       - *step-install-python-deps
       # Keep the JIT job on the toolkit's CUB to cover the fallback path.
-      - name: Fetch CCCL 3.4.0 headers for the release build
-        uses: actions/checkout@v7
-        with:
-          repository: NVIDIA/cccl
-          ref: a5630ac57111e1aaef8cfe0069ede566c3d15f60 # v3.4.0
-          path: .ci/cccl
-          persist-credentials: false
-          sparse-checkout: |
-            cub/cub
-            thrust/thrust
-            libcudacxx/include
+      - id: cccl
+        uses: ./.github/actions/setup-cccl
       - name: Build gsplat wheel with CCCL 3.4.0
+        env:
+          CCCL_FLAGS: ${{ steps.cccl.outputs.flags }}
         run: |
-          # Put all three header trees before the toolkit includes added by PyTorch.
-          # Fail the build if nvcc would silently use the older warp reduction.
-          cccl="$PWD/.ci/cccl"
-          cat > "$RUNNER_TEMP/check-cccl.cuh" <<'EOF'
-          #include <cub/version.cuh>
-          static_assert(CUB_VERSION == 300400, "Expected CCCL 3.4.0");
-          EOF
-          export PYTORCH_NVCC="$PYTORCH_NVCC -I$cccl/cub -I$cccl/thrust -I$cccl/libcudacxx/include -include $RUNNER_TEMP/check-cccl.cuh"
+          # Keep the include flags in ccache's command line and cache key.
+          export PYTORCH_NVCC="$PYTORCH_NVCC $CCCL_FLAGS"
           ccache -z
           pip wheel -v --no-build-isolation --no-deps --wheel-dir dist .
           ccache -s -v

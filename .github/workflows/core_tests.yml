@@ -57,19 +57,11 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: NVIDIA/cccl
-          ref: a5630ac57111e1aaef8cfe0069ede566c3d15f60 # v3.4.0
-          path: .ci/cccl
-          persist-credentials: false
-          sparse-checkout: |
-            cub/cub
-            thrust/thrust
-            libcudacxx/include
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - id: cccl
+        uses: ./.github/actions/setup-cccl
       - name: Get CUDA 12.9.0 compiler and runtime headers
         working-directory: ${{ runner.temp }}
         run: |
@@ -89,4 +81,6 @@ jobs:
           python -m pip download --no-deps --no-cache-dir --index-url https://download.pytorch.org/whl/cu129 torch==2.9.1+cu129
           unzip -q torch-*.whl 'torch/include/*'
       - name: Check the 3DGS backward kernel with CCCL 3.4.0
+        env:
+          NVCC_PREPEND_FLAGS: ${{ steps.cccl.outputs.flags }}
         run: bash .github/workflows/cuda/test_cccl.sh
