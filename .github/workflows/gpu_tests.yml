@@ -4,15 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  pull_request_review:
-    types: [submitted]
 
 permissions:
   contents: read
 
 concurrency:
-  # A later review must not cancel a GPU run that a maintainer requested.
-  group: ${{ github.workflow }}-${{ github.event.review.id || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -34,7 +31,7 @@ jobs:
   # spec and common setup steps carry YAML anchors (&name) that later jobs
   # reuse via aliases (*name).
   jit-test-debug:
-    if: github.event_name != 'pull_request_review'
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/cccl-') }}
     runs-on: [self-hosted, linux, X64, gpu]
     timeout-minutes: 90
     container: &container-cuda
@@ -105,7 +102,7 @@ jobs:
           ccache -s -v
 
   aot-test-release:
-    if: github.event_name != 'pull_request_review'
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/cccl-') }}
     runs-on: [self-hosted, linux, X64, gpu]
     timeout-minutes: 90
     container: *container-cuda
@@ -159,17 +156,13 @@ jobs:
       - name: Run gsplat tests
         run: pytest -sv
 
-  # A maintainer opts in by putting /test-cccl on its own line in an
-  # approving review. Check permissions and the live PR without checkout.
+  # A maintainer stages the reviewed commit upstream and explicitly dispatches
+  # this workflow on ci/cccl-pr-<number>-<full SHA>. See docs/DEV.md.
+  # Never run this workflow in response to a fork's PR or review events.
   approve-cccl:
     if: >-
-      github.event_name == 'pull_request_review' &&
-      github.event.review.state == 'approved' &&
-      contains(github.event.review.body, '/test-cccl') &&
-      github.event.review.commit_id == github.event.pull_request.head.sha &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.actor == github.event.review.user.login &&
-      github.actor != github.event.pull_request.user.login
+      github.event_name == 'workflow_dispatch' && !github.event.repository.fork &&
+      startsWith(github.ref, 'refs/heads/ci/cccl-')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -178,40 +171,47 @@ jobs:
       attempt: ${{ steps.check.outputs.attempt }}
     steps:
       - id: check
-        name: Verify maintainer approval of the current commit
+        name: Verify the maintainer and reviewed PR commit before allocating a GPU
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEW_ID: ${{ github.event.review.id }}
-          SHA: ${{ github.event.review.commit_id }}
         run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF" =~ ^refs/heads/ci/cccl-pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]]; then
+            echo "::error::Expected ci/cccl-pr-<number>-<full SHA>."
+            exit 1
+          fi
+          pr=${BASH_REMATCH[1]}
+          if [[ "${BASH_REMATCH[2]}" != "$GITHUB_SHA" || "$GITHUB_TRIGGERING_ACTOR" != "$GITHUB_ACTOR" ]]; then
+            echo "::error::Dispatch the exact reviewed commit as the approving maintainer."
+            exit 1
+          fi
+
           repo="repos/$GITHUB_REPOSITORY"
           role=$(gh api "$repo/collaborators/$GITHUB_ACTOR/permission" --jq .role_name)
           if [[ "$role" != maintain && "$role" != admin ]]; then
-            echo "Skipping GPU tests. A maintainer or admin must approve the run."
-            exit 0
+            echo "::error::A maintainer or admin must authorize GPU testing."
+            exit 1
           fi
-          # Recheck the review and head on reruns, including dismissed reviews.
-          pr="$repo/pulls/$PR_NUMBER"
-          gh api "$pr/reviews/$REVIEW_ID" | jq -e '
-            .state == "APPROVED" and .user.login == env.GITHUB_ACTOR and
-            .commit_id == env.SHA and (.body | test("(?m)^/test-cccl\\r?$"))
-          '
-          gh api "$pr" | jq -e '
+          : "${GITHUB_ACTOR_ID:?Missing dispatching user ID}"
+          gh api "$repo/pulls/$pr" | jq -e '
             .state == "open" and .draft == false and .base.ref == "main" and
-            .head.sha == env.SHA
-          '
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            .head.sha == env.GITHUB_SHA and .user.id != null and
+            (.user.id | tostring) != env.GITHUB_ACTOR_ID
+          ' || {
+            echo "::error::Expected the current head of an open PR to main from another author."
+            exit 1
+          }
+
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   cccl-pr:
     name: CCCL 3.4.0 / 3DGS GPU tests
     needs: approve-cccl
-    # Rerun the whole workflow so the approval is checked again.
+    # A partial rerun must not reuse a previous attempt's authorization.
     if: >-
-      needs.approve-cccl.outputs.sha != '' &&
+      needs.approve-cccl.outputs.sha == github.sha &&
       needs.approve-cccl.outputs.attempt == github.run_attempt
     runs-on: [self-hosted, linux, X64, gpu]
     timeout-minutes: 90

@@ -52,7 +52,8 @@ After cloning the repository, run the bootstrap script to initialize it for deve
 ./bootstrap.sh
 ```
 
-Since there is no GPU supported on github workflow container, we don't test against those cuda unit tests under `tests/` in PR. So it is recommended to check test pass locally before committing:
+The automatic PR checks run on CPU runners. They compile the 3DGS backward
+kernel with CCCL 3.4.0 and inspect its PTX. Run CUDA tests locally as well.
 
 ```bash
 pytest tests/  # check for all tests
@@ -61,6 +62,32 @@ pytest -sv  # mirror the GPU CI (all tests live under tests/)
 ```
 
 Note that `pytest` recognizes and runs all functions named as `test_*`, so you should name the test functions in this pattern. See `test_basic.py` as an example.
+
+### Pre-merge CCCL 3.4 GPU test
+
+A repository maintainer or admin other than the author can authorize a GPU
+run by manually dispatching **GPU Tests** on the exact reviewed commit. Review
+the entire change first, including workflows, actions, submodules and build
+scripts. Only stage trusted code on an upstream branch restricted to maintainers.
+Keep access to the self-hosted runner restricted outside the workflow.
+
+Set `pr` to the PR number and run these commands from the reviewed checkout.
+They create a new upstream branch only if the reviewed commit is still current.
+
+```bash
+upstream=nerfstudio-project/gsplat
+sha=$(git rev-parse HEAD)
+branch="ci/cccl-pr-$pr-$sha"
+test "$sha" = "$(gh api "repos/$upstream/pulls/$pr" --jq .head.sha)" &&
+  gh api "repos/$upstream/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" &&
+  gh workflow run gpu_tests.yml --repo "$upstream" --ref "$branch"
+```
+
+The hosted job verifies the dispatcher's role and checks the staged SHA against
+the open PR targeting `main`. The GPU job tests the pinned wheel without mounting
+the shared caches. Before merging, verify **CCCL 3.4.0 / 3DGS GPU tests** passed
+on the current head. If it changes, review and stage the new head.
+For a retry, dispatch the same reviewed branch again or rerun all jobs.
 
 ## Build the Doc Locally
 
