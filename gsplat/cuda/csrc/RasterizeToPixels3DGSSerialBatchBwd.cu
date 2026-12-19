@@ -25,6 +25,12 @@
 #    include <ATen/cuda/Atomic.cuh>
 #    include <c10/cuda/CUDAStream.h>
 #    include <cooperative_groups.h>
+#    if !defined(USE_ROCM)
+#        include <cub/version.cuh>
+#        if CUB_VERSION >= 300400
+#            include <cub/warp/warp_reduce_batched.cuh>
+#        endif
+#    endif
 
 #    include "Common.h"
 #    include "Rasterization.h"
@@ -38,7 +44,7 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 
 namespace cg = cooperative_groups;
 
-template<uint32_t CDIM, typename scalar_t>
+template<uint32_t CDIM, typename scalar_t, uint32_t WarpSize>
 __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const uint32_t I,
     const uint32_t N,
@@ -151,9 +157,9 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
 
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing
-    const uint32_t tr              = block.thread_rank();
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-    const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
+    const uint32_t tr            = block.thread_rank();
+    auto warp                    = cg::tiled_partition<WarpSize>(block);
+    const int32_t warp_bin_final = cg::reduce(warp, bin_final, cg::greater<int>());
     for(int64_t b = 0; b < num_batches; ++b)
     {
         // resync all threads before writing next batch of shared mem
@@ -282,6 +288,79 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     buffer[k] += rgbs_batch[t * CDIM + k] * fac;
                 }
             }
+#    if !defined(USE_ROCM) && CUB_VERSION >= 300400
+            // Only batch full warps and bounded feature widths. More channels
+            // increase register pressure, and a scalar has few sums to interleave.
+            if constexpr(WarpSize == 32 && CDIM > 1 && CDIM <= 32)
+            {
+                // Inactive pixels supply zeroes. Keep the absolute-gradient
+                // slots even when disabled so the color layout stays fixed.
+                constexpr int kConic   = 0;
+                constexpr int kOpacity = kConic + 3;
+                constexpr int kMean    = kOpacity + 1;
+                constexpr int kAbsMean = kMean + 2;
+                constexpr int kColor   = kAbsMean + 2;
+                constexpr int kCount   = kColor + CDIM;
+                constexpr int kStripes = (kCount + WarpSize - 1) / WarpSize;
+                float gradients[kCount];
+                gradients[kConic]       = v_conic_local.x;
+                gradients[kConic + 1]   = v_conic_local.y;
+                gradients[kConic + 2]   = v_conic_local.z;
+                gradients[kOpacity]     = v_opacity_local;
+                gradients[kMean]        = v_xy_local.x;
+                gradients[kMean + 1]    = v_xy_local.y;
+                gradients[kAbsMean]     = v_xy_abs_local.x;
+                gradients[kAbsMean + 1] = v_xy_abs_local.y;
+#        pragma unroll
+                for(uint32_t k = 0; k < CDIM; ++k)
+                {
+                    gradients[kColor + k] = v_rgb_local[k];
+                }
+
+                using Reduce = cub::WarpReduceBatched<float, kCount, WarpSize>;
+                typename Reduce::TempStorage storage;
+                static_assert(sizeof(storage) <= sizeof(cub::NullType), "expected register-only warp reduction");
+                float sums[kStripes];
+                Reduce(storage).SumToStriped(gradients, sums);
+
+                // Lane L owns entries L and (for wide colors) L + WarpSize.
+                // Preserve system scope for the multi-GPU launcher.
+                const int32_t g = id_batch[t];
+                const int lane  = warp.thread_rank();
+                float *rgb      = v_colors + CDIM * g;
+                if constexpr(kStripes == 2)
+                {
+                    if(lane + WarpSize < kCount)
+                    {
+                        atomicAdd_system(rgb + (lane + WarpSize - kColor), sums[1]);
+                    }
+                }
+                if(lane < kOpacity)
+                {
+                    atomicAdd_system(reinterpret_cast<float *>(v_conics + g) + lane, sums[0]);
+                }
+                else if(lane == kOpacity)
+                {
+                    atomicAdd_system(v_opacities + g, sums[0]);
+                }
+                else if(lane < kAbsMean)
+                {
+                    atomicAdd_system(reinterpret_cast<float *>(v_means2d + g) + (lane - kMean), sums[0]);
+                }
+                else if(lane < kColor)
+                {
+                    if(v_means2d_abs != nullptr)
+                    {
+                        atomicAdd_system(reinterpret_cast<float *>(v_means2d_abs + g) + (lane - kAbsMean), sums[0]);
+                    }
+                }
+                else if(lane < kCount)
+                {
+                    atomicAdd_system(rgb + (lane - kColor), sums[0]);
+                }
+                continue;
+            }
+#    endif
             warpSum<CDIM>(v_rgb_local, warp);
             warpSum(v_conic_local, warp);
             warpSum(v_xy_local, warp);
@@ -320,6 +399,15 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             }
         }
     }
+}
+
+// A 4x4 tile has only 16 threads. Use a matching cooperative group for
+// its fallback path so no collective waits on lanes outside the block.
+template<uint32_t CDIM>
+static auto select_3dgs_bwd_kernel(uint32_t tile_size)
+{
+    return tile_size == 4 ? rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float, 16>
+                          : rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float, 32>;
 }
 
 void launch_rasterize_to_pixels_3dgs_bwd_kernel(
@@ -383,50 +471,47 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     auto launch_kernel = [&]<typename ChannelsT>()
     {
         constexpr uint32_t CDIM = ChannelsT::value;
+        auto kernel             = select_3dgs_bwd_kernel<CDIM>(tile_size);
 
         int64_t shmem_size
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
 
-        if(cudaFuncSetAttribute(
-               rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size
-           )
-           != cudaSuccess)
+        if(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size) != cudaSuccess)
         {
             AT_ERROR(
                 "Failed to set maximum shared memory size (requested ", shmem_size, " bytes), try lowering tile_size."
             );
         }
 
-        rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>
-            <<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
-                I,
-                N,
-                n_isects,
-                packed,
-                reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
-                reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
-                colors.const_data_ptr<float>(),
-                opacities.const_data_ptr<float>(),
-                backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr,
-                masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr,
-                image_width,
-                image_height,
-                tile_size,
-                tile_width,
-                tile_height,
-                0,
-                tile_offsets.const_data_ptr<int64_t>(),
-                flatten_ids.const_data_ptr<int32_t>(),
-                render_alphas.const_data_ptr<float>(),
-                last_ids.const_data_ptr<int32_t>(),
-                v_render_colors.const_data_ptr<float>(),
-                v_render_alphas.const_data_ptr<float>(),
-                v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
-                reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
-                reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
-                v_colors.data_ptr<float>(),
-                v_opacities.data_ptr<float>()
-            );
+        kernel<<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
+            I,
+            N,
+            n_isects,
+            packed,
+            reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
+            reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
+            colors.const_data_ptr<float>(),
+            opacities.const_data_ptr<float>(),
+            backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr,
+            masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            0,
+            tile_offsets.const_data_ptr<int64_t>(),
+            flatten_ids.const_data_ptr<int32_t>(),
+            render_alphas.const_data_ptr<float>(),
+            last_ids.const_data_ptr<int32_t>(),
+            v_render_colors.const_data_ptr<float>(),
+            v_render_alphas.const_data_ptr<float>(),
+            v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
+            reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
+            reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
+            v_colors.data_ptr<float>(),
+            v_opacities.data_ptr<float>()
+        );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     const bool dispatched = dispatch::dispatch(SupportedChannels{channels}, std::move(launch_kernel));
@@ -490,6 +575,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
     auto launch_kernels = [&]<typename ChannelsT>()
     {
         constexpr uint32_t CDIM = ChannelsT::value;
+        auto kernel             = select_3dgs_bwd_kernel<CDIM>(tile_size);
 
         int64_t shmem_size
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
@@ -497,12 +583,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
         for(const auto device_id: c10::irange(c10::cuda::device_count()))
         {
             C10_CUDA_CHECK(cudaSetDevice(device_id));
-            if(cudaFuncSetAttribute(
-                   rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>,
-                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                   shmem_size
-               )
-               != cudaSuccess)
+            if(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size) != cudaSuccess)
             {
                 AT_ERROR(
                     "Failed to set maximum shared memory size (requested ",
@@ -517,7 +598,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
             if(block_count > 0)
             {
                 dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};
-                rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float><<<grid, threads, shmem_size, stream>>>(
+                kernel<<<grid, threads, shmem_size, stream>>>(
                     I,
                     N,
                     n_isects,
