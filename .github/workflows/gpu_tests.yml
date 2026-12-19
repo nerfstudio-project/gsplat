@@ -86,6 +86,8 @@ jobs:
           pip download --dest $TORCH_DEPS --index-url $TORCH_INDEX torch==$TORCH_VERSION
           export PIP_FIND_LINKS=$TORCH_DEPS
           pip install --no-index "torch==$TORCH_VERSION"
+          # Fail before either build if PyTorch would skip the GPU tests.
+          python -c "import torch; print('PyTorch GPU:', torch.cuda.get_device_name())"
           # BUILD_NO_CUDA=1 skips the CUDA extensions build at install time; kernels are
           # compiled on first import (JIT jobs) or during 'pip wheel' (AOT jobs).
           BUILD_NO_CUDA=1 pip install -e .[dev]
@@ -112,8 +114,28 @@ jobs:
       - *step-install-system-deps
       - *step-checkout
       - *step-install-python-deps
-      - name: Build gsplat wheel
+      # Keep the JIT job on the toolkit's CUB to cover the fallback path.
+      - name: Fetch CCCL 3.4.0 headers for the release build
+        uses: actions/checkout@v7
+        with:
+          repository: NVIDIA/cccl
+          ref: a5630ac57111e1aaef8cfe0069ede566c3d15f60 # v3.4.0
+          path: .ci/cccl
+          persist-credentials: false
+          sparse-checkout: |
+            cub/cub
+            thrust/thrust
+            libcudacxx/include
+      - name: Build gsplat wheel with CCCL 3.4.0
         run: |
+          # Put all three header trees before the toolkit includes added by PyTorch.
+          # Fail the build if nvcc would silently use the older warp reduction.
+          cccl="$PWD/.ci/cccl"
+          cat > "$RUNNER_TEMP/check-cccl.cuh" <<'EOF'
+          #include <cub/version.cuh>
+          static_assert(CUB_VERSION == 300400, "Expected CCCL 3.4.0");
+          EOF
+          export PYTORCH_NVCC="$PYTORCH_NVCC -I$cccl/cub -I$cccl/thrust -I$cccl/libcudacxx/include -include $RUNNER_TEMP/check-cccl.cuh"
           ccache -z
           pip wheel -v --no-build-isolation --no-deps --wheel-dir dist .
           ccache -s -v
@@ -128,5 +150,12 @@ jobs:
           # Remove the source __init__.py so pytest imports the installed wheel,
           # not the source tree (pytest.ini sets pythonpath = .).
           rm gsplat/__init__.py
-          python -c "import gsplat; print('gsplat:', gsplat.__file__)"
+          # The rasterization tests skip when their renderer is unavailable.
+          python - <<'PY'
+          import gsplat
+          from gsplat import csrc
+
+          print("gsplat:", gsplat.__file__, csrc.__file__)
+          assert gsplat.has_3dgs() and gsplat.has_3dgut(), "Both renderers are required"
+          PY
           pytest -sv
