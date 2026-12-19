@@ -1,0 +1,31 @@
+name: Set up CCCL for CUDA builds
+description: Prepare the pinned CUB, Thrust and libcudacxx headers and verify their selection in nvcc.
+outputs:
+  flags:
+    description: Compiler flags to prepend before the toolkit include directories.
+    value: ${{ steps.flags.outputs.flags }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: NVIDIA/cccl
+        ref: a5630ac57111e1aaef8cfe0069ede566c3d15f60 # v3.4.0
+        path: .ci/cccl
+        persist-credentials: false
+        sparse-checkout: |
+          cub/cub
+          thrust/thrust
+          libcudacxx/include
+    - id: flags
+      shell: bash
+      run: |
+        # Ninja builds outside the checkout. Use absolute paths that native
+        # nvcc can resolve on Windows as well as Linux.
+        root=$(python -c 'from pathlib import Path; print(Path(".ci").resolve().as_posix(), end="")')
+        cat > "$root/check-cccl.cuh" <<'EOF'
+        #include <cub/version.cuh>
+        static_assert(CUB_VERSION == 300400, "Expected CCCL 3.4.0");
+        EOF
+        printf 'flags=-I"%s/cccl/cub" -I"%s/cccl/thrust" -I"%s/cccl/libcudacxx/include" -include "%s/check-cccl.cuh"\n' \
+          "$root" "$root" "$root" "$root" >> "$GITHUB_OUTPUT"

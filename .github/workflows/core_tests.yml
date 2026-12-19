@@ -47,3 +47,40 @@ jobs:
         run: lint/format-code.sh --check --full
       - name: Run Tests.
         run: pytest tests/
+
+  cccl-3-4:
+    name: CCCL 3.4.0 / 3DGS WarpReduceBatched
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: cccl
+        uses: ./.github/actions/setup-cccl
+      - name: Get CUDA 12.9.0 compiler and runtime headers
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://developer.download.nvidia.com/compute/cuda/redist
+          curl -fsSL --retry 3 "$base/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.41-archive.tar.xz" -o nvcc.tar.xz
+          curl -fsSL --retry 3 "$base/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.37-archive.tar.xz" -o cudart.tar.xz
+          sha256sum -c <<'EOF'
+          b3a0e115840e04c0cfa559263cbbe8b78a2455788e12605732aff68abc50dd34  nvcc.tar.xz
+          db950a2443a34daa10069c8df1bccec868af3144cb898cd1d903a9ea04cccfa4  cudart.tar.xz
+          EOF
+          mkdir cuda
+          tar -xf nvcc.tar.xz --strip-components=1 -C cuda
+          tar -xf cudart.tar.xz --strip-components=1 -C cuda
+      - name: Extract PyTorch headers
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pip download --no-deps --no-cache-dir --index-url https://download.pytorch.org/whl/cu129 torch==2.9.1+cu129
+          unzip -q torch-*.whl 'torch/include/*'
+      - name: Check the 3DGS backward kernel with CCCL 3.4.0
+        env:
+          NVCC_PREPEND_FLAGS: ${{ steps.cccl.outputs.flags }}
+        run: bash .github/workflows/cuda/test_cccl.sh

@@ -107,8 +107,17 @@ jobs:
           BUILD_NO_CUDA=1 pip install .
         shell: bash
 
+      # Pin headers only for native wheels. Source and PyPI builds keep the
+      # user's toolkit when the extension is compiled locally.
+      - name: Set up CCCL for the CUDA wheel
+        if: ${{ matrix.cuda-version != 'cpu' }}
+        id: cccl
+        uses: ./.github/actions/setup-cccl
+
       - name: Build wheel
         env:
+          # Prepend before the toolkit include directories supplied by PyTorch.
+          NVCC_PREPEND_FLAGS: ${{ steps.cccl.outputs.flags }}
           # Step-level env so Windows Python sees CUDA_HOME (bash export does not propagate to python.exe)
           CUDA_HOME: ${{ runner.os == 'Windows' && (matrix.cuda-version == 'cu130' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0' || matrix.cuda-version == 'cu129' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9' || matrix.cuda-version == 'cu128' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8' || 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6') || '' }}
         run: |
