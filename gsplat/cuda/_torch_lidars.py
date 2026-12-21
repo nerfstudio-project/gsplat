@@ -232,7 +232,9 @@ class _RowOffsetStructuredSpinningLidarModel(_StructuredSpinningLidarModel):
         ray_y = ray_normalized[..., 1]
         ray_z = ray_normalized[..., 2]
         azimuth = torch.atan2(ray_y, ray_x)
-        elevation = torch.asin(ray_z)
+        # Clamp before asin, as Lidars.cuh does: on CUDA, rsqrt in _safe_normalize
+        # can leave a (nearly) vertical ray's z an ulp past +/-1, and asin gives NaN.
+        elevation = torch.asin(ray_z.clamp(-1.0, 1.0))
 
         # Scale angles to pixel space
         column = azimuth * self.ANGLE_TO_PIXEL_SCALING_FACTOR

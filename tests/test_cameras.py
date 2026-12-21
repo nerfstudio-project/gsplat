@@ -1011,6 +1011,35 @@ def test_projection_rejects_rays_beyond_max_angle(test_camera, ref_camera):
 
 
 @pytest.mark.parametrize(
+    "camera_model", [model for model in CAMERA_MODELS if "lidar" in model]
+)
+@pytest.mark.parametrize("batch_dims", [()])
+@pytest.mark.parametrize("image_dims", [(127, 256)])
+@pytest.mark.parametrize("rs_type", expand_named_params(DEFAULT_ROLLING_SHUTTER_TYPE))
+def test_lidar_reference_projects_vertical_rays_without_nan(ref_camera):
+    """Rays along +z / -z must project to elevation +/- pi/2, not NaN.
+
+    On CUDA, the rsqrt in `_safe_normalize` leaves the normalized z of a few
+    percent of such rays an ulp past +/-1; the reference has to clamp before
+    asin, as Lidars.cuh does. Others land an ulp below 1, where float32 asin
+    is already 3.5e-4 rad short of pi/2, hence the tolerance.
+    """
+    device = ref_camera.device
+    gen = torch.Generator(device=device).manual_seed(SEED)
+    n = 4096
+    scale = torch.exp(torch.randn(n, 1, device=device, generator=gen) * 5)
+    up = torch.tensor([0.0, 0.0, 1.0], device=device) * scale
+    rays = torch.cat([up, -up])
+
+    imgpt, _ = ref_camera.camera_ray_to_image_point(rays, 0.0)
+
+    assert not torch.isnan(imgpt).any()
+    k = _RowOffsetStructuredSpinningLidarModel.ANGLE_TO_PIXEL_SCALING_FACTOR
+    expected = torch.cat([torch.ones(n), -torch.ones(n)]).to(device) * (math.pi / 2)
+    assert_close(imgpt[:, 1], expected * k, atol=1e-3 * k, rtol=0)
+
+
+@pytest.mark.parametrize(
     "reference_poly",
     [
         FThetaPolynomialType.ANGLE_TO_PIXELDIST,
