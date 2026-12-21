@@ -354,8 +354,10 @@ __device__ __forceinline__ float3 apply_bivariate_distortion(float3 camera_ray, 
 {
     float inv_len   = rsqrtf(camera_ray.x * camera_ray.x + camera_ray.y * camera_ray.y + camera_ray.z * camera_ray.z);
     float3 ray_norm = make_float3(camera_ray.x * inv_len, camera_ray.y * inv_len, camera_ray.z * inv_len);
-    float phi       = asinf(ray_norm.x);
-    float theta     = asinf(ray_norm.y);
+    // rsqrtf can leave |ray_norm.x| or |ray_norm.y| one ulp above 1 for an
+    // axis-aligned ray, and asinf of that is NaN.
+    float phi       = asinf(fminf(fmaxf(ray_norm.x, -1.0f), 1.0f));
+    float theta     = asinf(fminf(fmaxf(ray_norm.y, -1.0f), 1.0f));
     float adj_phi   = eval_poly_2d(phi, theta, p.h_poly, p.h_poly_degree);
     float adj_theta = eval_poly_2d(phi, theta, p.v_poly, p.v_poly_degree);
     float x         = sinf(adj_phi);
@@ -396,8 +398,10 @@ __device__ __forceinline__ void apply_bivariate_distortion_bwd(
     }
     float inv_len   = rsqrtf(len_sq);
     float3 ray_norm = make_float3(camera_ray.x * inv_len, camera_ray.y * inv_len, camera_ray.z * inv_len);
-    float phi       = asinf(ray_norm.x);
-    float theta     = asinf(ray_norm.y);
+    // rsqrtf can leave |ray_norm.x| or |ray_norm.y| one ulp above 1 for an
+    // axis-aligned ray, and asinf of that is NaN.
+    float phi       = asinf(fminf(fmaxf(ray_norm.x, -1.0f), 1.0f));
+    float theta     = asinf(fminf(fmaxf(ray_norm.y, -1.0f), 1.0f));
     float adj_phi   = eval_poly_2d(phi, theta, p.h_poly, p.h_poly_degree);
     float adj_theta = eval_poly_2d(phi, theta, p.v_poly, p.v_poly_degree);
     float x_out     = sinf(adj_phi);
