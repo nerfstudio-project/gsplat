@@ -1048,6 +1048,57 @@ def test_round_trip_projection_bivariate(ideal_projection, windshield_distortion
     assert torch.allclose(roundtrip, image_points, atol=1e-3)
 
 
+def test_bivariate_distortion_axis_aligned_rays_stay_finite(
+    windshield_distortion, sensor_device
+):
+    """Rays along the image x and y axes must not turn asin() into NaN.
+
+    ``rsqrtf`` can round ``x * rsqrtf(x * x)`` to one ulp above 1, which made
+    ``asinf`` return NaN in the forward image points and, through atomicAdd,
+    in the whole distortion coefficient gradient (#1121).
+    """
+    # An equidistant fisheye whose image holds 90 degree rays (r = f * pi / 2).
+    projection = OpenCVFisheyeProjection(
+        principal_point=torch.tensor([500.0, 500.0], device=sensor_device),
+        focal_length=torch.tensor([100.0, 100.0], device=sensor_device),
+        forward_poly=torch.zeros(4, device=sensor_device),
+        approx_backward_factor=torch.tensor([1.0], device=sensor_device),
+        resolution=(1000, 1000),
+        newton_iterations=10,
+        max_angle=1.8,
+        min_2d_norm=1e-6,
+    )
+    coeffs = (
+        windshield_distortion.distortion_coeffs.detach().clone().requires_grad_(True)
+    )
+    distortion = BivariateWindshieldDistortion(
+        coeffs,
+        int(ReferencePolynomial.FORWARD),
+        windshield_distortion.h_poly_degree,
+        windshield_distortion.v_poly_degree,
+    )
+    # Lengths from 1 to 2 in float32 steps of 2**-12, along +x, -x, +y and -y.
+    lengths = 1.0 + torch.arange(4097, device=sensor_device) * 2.0**-12
+    zeros = torch.zeros_like(lengths)
+    rays = torch.cat(
+        [
+            torch.stack([lengths, zeros, zeros], dim=-1),
+            torch.stack([-lengths, zeros, zeros], dim=-1),
+            torch.stack([zeros, lengths, zeros], dim=-1),
+            torch.stack([zeros, -lengths, zeros], dim=-1),
+        ]
+    )
+    image_points, valid = camera_rays_to_image_points(
+        rays, projection, distortion, allow_device_transfer=True
+    )
+    # Exactly 90 degree rays come out of the distortion with z = 0 and are
+    # invalid; their gradient must still not poison the coefficients.
+    assert valid.any()
+    assert torch.isfinite(image_points).all()
+    image_points.sum().backward()
+    assert torch.isfinite(coeffs.grad).all()
+
+
 def test_bivariate_distortion_grad_accumulates_uniformly(
     ideal_projection, windshield_distortion, sensor_device
 ):
