@@ -25,6 +25,12 @@
 #    include <ATen/cuda/Atomic.cuh>
 #    include <c10/cuda/CUDAStream.h>
 #    include <cooperative_groups.h>
+#    if !defined(USE_ROCM)
+#        include <cub/version.cuh>
+#        if CUB_VERSION >= 300400
+#            include <cub/warp/warp_reduce_batched.cuh>
+#        endif
+#    endif
 
 #    include "Common.h"
 #    include "Rasterization.h"
@@ -38,7 +44,219 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 
 namespace cg = cooperative_groups;
 
-template<uint32_t CDIM, typename scalar_t>
+namespace
+{
+    // Reference the per-thread gradients so warpSum can reduce them in place.
+    template<uint32_t CDIM>
+    struct LocalGradients
+    {
+        float (&rgb)[CDIM];
+        vec3 &conic;
+        vec2 &xy;
+        vec2 &xy_abs;
+        float &opacity;
+    };
+
+    // The default reduces each component and writes the sums from lane 0.
+    template<uint32_t CDIM, uint32_t WarpSize>
+    struct GradientReducer
+    {
+        static constexpr bool kCacheBackground = WarpSize == 16 && CDIM == 128;
+
+        template<typename WarpT, typename T>
+        static __device__ __forceinline__ void accumulate(
+            WarpT &warp,
+            const int32_t *id_batch,
+            uint32_t t,
+            const LocalGradients<CDIM> &local,
+            vec3 *conics,
+            vec2 *means,
+            vec2 *abs_means,
+            T *colors,
+            T *opacities
+        )
+        {
+            warpSum<CDIM>(local.rgb, warp);
+            warpSum(local.conic, warp);
+            warpSum(local.xy, warp);
+            if(abs_means != nullptr)
+            {
+                warpSum(local.xy_abs, warp);
+            }
+            warpSum(local.opacity, warp);
+            if(warp.thread_rank() == 0)
+            {
+                const int32_t g = id_batch[t]; // Flattened index in [I * N] or [nnz].
+
+                float *v_rgb_ptr = colors + CDIM * g;
+#    pragma unroll
+                for(uint32_t k = 0; k < CDIM; ++k)
+                {
+                    atomicAdd_system(v_rgb_ptr + k, local.rgb[k]);
+                }
+
+                float *v_conic_ptr = reinterpret_cast<float *>(conics) + 3 * g;
+                atomicAdd_system(v_conic_ptr, local.conic.x);
+                atomicAdd_system(v_conic_ptr + 1, local.conic.y);
+                atomicAdd_system(v_conic_ptr + 2, local.conic.z);
+
+                float *v_xy_ptr = reinterpret_cast<float *>(means) + 2 * g;
+                atomicAdd_system(v_xy_ptr, local.xy.x);
+                atomicAdd_system(v_xy_ptr + 1, local.xy.y);
+
+                if(abs_means != nullptr)
+                {
+                    float *v_xy_abs_ptr = reinterpret_cast<float *>(abs_means) + 2 * g;
+                    atomicAdd_system(v_xy_abs_ptr, local.xy_abs.x);
+                    atomicAdd_system(v_xy_abs_ptr + 1, local.xy_abs.y);
+                }
+
+                atomicAdd_system(opacities + g, local.opacity);
+            }
+        }
+    };
+
+#    if !defined(USE_ROCM) && CUB_VERSION >= 300400
+#        if defined(__CUDA_ARCH__)
+    constexpr uint32_t kBwdArch = __CUDA_ARCH__;
+#        else
+    constexpr uint32_t kBwdArch = 0;
+#        endif
+
+    // SM86 benefits from separate color writes even for one exactly full stripe.
+    GSPLAT_HOST_DEVICE constexpr bool separate_color_writes(uint32_t arch, uint32_t count, uint32_t warp_size)
+    {
+        return count > warp_size || (arch == 860 && count == warp_size);
+    }
+
+    static_assert(separate_color_writes(860, 32, 32) && !separate_color_writes(900, 32, 32));
+    static_assert(!separate_color_writes(860, 15, 16) && separate_color_writes(900, 17, 16));
+
+    // Match the logical warp to the tile. The eight non-color terms
+    // participate even for scalar features.
+    template<uint32_t CDIM, uint32_t WarpSize>
+        requires(CDIM <= 32 || (WarpSize == 16 && CDIM == 128))
+    struct GradientReducer<CDIM, WarpSize>
+    {
+        // Caching the background dot for 128 batched channels grows the
+        // stack frame on SM86. Keep the inline dot there.
+        static constexpr bool kCacheBackground = CDIM <= 32 || kBwdArch != 860;
+
+        template<typename WarpT, typename T>
+        static __device__ __forceinline__ void accumulate(
+            WarpT &warp,
+            const int32_t *id_batch,
+            uint32_t t,
+            const LocalGradients<CDIM> &local,
+            vec3 *conics,
+            vec2 *means,
+            vec2 *abs_means,
+            T *colors,
+            T *opacities
+        )
+        {
+            // The absolute-gradient slots are always present. Derive them from
+            // the signed pixel gradients here so packing needs no conditional
+            // inputs. Only the writeback depends on whether absgrad is enabled.
+            constexpr int kConic   = 0;
+            constexpr int kOpacity = kConic + 3;
+            constexpr int kMean    = kOpacity + 1;
+            constexpr int kAbsMean = kMean + 2;
+            constexpr int kColor   = kAbsMean + 2;
+            constexpr int kCount   = kColor + CDIM;
+            constexpr int kStripes = (kCount + WarpSize - 1) / WarpSize;
+            float gradients[kCount];
+            gradients[kConic]       = local.conic.x;
+            gradients[kConic + 1]   = local.conic.y;
+            gradients[kConic + 2]   = local.conic.z;
+            gradients[kOpacity]     = local.opacity;
+            gradients[kMean]        = local.xy.x;
+            gradients[kMean + 1]    = local.xy.y;
+            gradients[kAbsMean]     = abs(local.xy.x);
+            gradients[kAbsMean + 1] = abs(local.xy.y);
+#        pragma unroll
+            for(uint32_t k = 0; k < CDIM; ++k)
+            {
+                gradients[kColor + k] = local.rgb[k];
+            }
+
+            using Reduce = cub::WarpReduceBatched<float, kCount, WarpSize>;
+            typename Reduce::TempStorage storage;
+            static_assert(sizeof(storage) <= sizeof(cub::NullType), "expected register-only warp reduction");
+            float sums[kStripes];
+            Reduce(storage).SumToStriped(gradients, sums);
+
+            // For a full stripe on SM86, separating the color writes lets
+            // nvcc use uniform address arithmetic in the tile loop. Hopper
+            // and Blackwell favor a combined single-stripe writeback.
+            constexpr bool kSeparateColors = separate_color_writes(kBwdArch, kCount, WarpSize);
+            // Preserve system scope for the multi-GPU launcher.
+            const int32_t g                = id_batch[t];
+            const int lane                 = warp.thread_rank();
+            float *rgb                     = colors + CDIM * g;
+            // A single color store per lane covers at most WarpSize channels,
+            // even if all terms fit in two stripes.
+            if constexpr(CDIM > WarpSize)
+            {
+                // Skip the non-color prefix and the padding of the final stripe.
+                // Unsigned subtraction puts the prefix outside the valid range.
+#        pragma unroll
+                for(uint32_t stripe = 0; stripe < kStripes; ++stripe)
+                {
+                    const uint32_t color = stripe * WarpSize + lane - kColor;
+                    if(color < CDIM)
+                    {
+                        atomicAdd_system(rgb + color, sums[stripe]);
+                    }
+                }
+            }
+            else if constexpr(kSeparateColors)
+            {
+                // For one stripe, lanes below kColor fail the unsigned bounds
+                // check. For two stripes, those lanes wrap to the last colors.
+                const uint32_t offset = lane - kColor;
+                const uint32_t color  = kStripes == 1 ? offset : offset % WarpSize;
+                if(color < CDIM)
+                {
+                    atomicAdd_system(rgb + color, lane < kColor ? sums[kStripes - 1] : sums[0]);
+                }
+            }
+            if(lane < kOpacity)
+            {
+                atomicAdd_system(reinterpret_cast<float *>(conics + g) + lane, sums[0]);
+            }
+            else if(lane == kOpacity || (CDIM == 1 && lane == kColor))
+            {
+                // A scalar color shares the opacity stride, so the two
+                // lanes can use a single atomic instruction.
+                auto *values = CDIM == 1 && lane == kColor ? colors : opacities;
+                atomicAdd_system(values + g, sums[0]);
+            }
+            else if(lane < kAbsMean)
+            {
+                atomicAdd_system(reinterpret_cast<float *>(means + g) + (lane - kMean), sums[0]);
+            }
+            else if(lane < kColor)
+            {
+                if(abs_means != nullptr)
+                {
+                    atomicAdd_system(reinterpret_cast<float *>(abs_means + g) + (lane - kAbsMean), sums[0]);
+                }
+            }
+            else if constexpr(!kSeparateColors && CDIM > 1)
+            {
+                if(lane < kCount)
+                {
+                    atomicAdd_system(rgb + (lane - kColor), sums[0]);
+                }
+            }
+        }
+    };
+
+#    endif
+} // namespace
+
+template<uint32_t CDIM, typename scalar_t, uint32_t WarpSize>
 __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const uint32_t I,
     const uint32_t N,
@@ -149,11 +367,28 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     }
     const float v_render_a = v_render_alphas[pix_id];
 
+    // The background dot product is invariant across Gaussians for each pixel.
+    const auto background_contribution = [&]()
+    {
+        float accum = 0.f;
+#    pragma unroll
+        for(uint32_t k = 0; k < CDIM; ++k)
+        {
+            accum += backgrounds[k] * v_render_c[k];
+        }
+        return accum;
+    };
+    // For 128 channels on a 4x4 tile, update each element immediately
+    // after consuming its old value to shorten register lifetimes.
+    constexpr bool kUpdateBufferEarly = WarpSize == 16 && CDIM == 128;
+    using Reducer                     = GradientReducer<CDIM, WarpSize>;
+    const float background_dot = Reducer::kCacheBackground && backgrounds != nullptr ? background_contribution() : 0.f;
+
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing
-    const uint32_t tr              = block.thread_rank();
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-    const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
+    const uint32_t tr            = block.thread_rank();
+    auto warp                    = cg::tiled_partition<WarpSize>(block);
+    const int32_t warp_bin_final = cg::reduce(warp, bin_final, cg::greater<int>());
     for(int64_t b = 0; b < num_batches; ++b)
     {
         // resync all threads before writing next batch of shared mem
@@ -244,19 +479,18 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 for(uint32_t k = 0; k < CDIM; ++k)
                 {
                     v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) * v_render_c[k];
+                    if constexpr(kUpdateBufferEarly)
+                    {
+                        buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    }
                 }
 
                 v_alpha += T_final * ra * v_render_a;
                 // contribution from background pixel
                 if(backgrounds != nullptr)
                 {
-                    float accum = 0.f;
-#    pragma unroll
-                    for(uint32_t k = 0; k < CDIM; ++k)
-                    {
-                        accum += backgrounds[k] * v_render_c[k];
-                    }
-                    v_alpha += -T_final * ra * accum;
+                    const float accum  = Reducer::kCacheBackground ? background_dot : background_contribution();
+                    v_alpha           += -T_final * ra * accum;
                 }
 
                 if(opac * vis <= MAX_ALPHA)
@@ -276,50 +510,38 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
+                if constexpr(!kUpdateBufferEarly)
+                {
 #    pragma unroll
-                for(uint32_t k = 0; k < CDIM; ++k)
-                {
-                    buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    for(uint32_t k = 0; k < CDIM; ++k)
+                    {
+                        buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    }
                 }
             }
-            warpSum<CDIM>(v_rgb_local, warp);
-            warpSum(v_conic_local, warp);
-            warpSum(v_xy_local, warp);
-            if(v_means2d_abs != nullptr)
-            {
-                warpSum(v_xy_abs_local, warp);
-            }
-            warpSum(v_opacity_local, warp);
-            if(warp.thread_rank() == 0)
-            {
-                int32_t g        = id_batch[t]; // flatten index in [I * N] or [nnz]
-                float *v_rgb_ptr = (float *)(v_colors) + CDIM * g;
-#    pragma unroll
-                for(uint32_t k = 0; k < CDIM; ++k)
-                {
-                    atomicAdd_system(v_rgb_ptr + k, v_rgb_local[k]);
-                }
 
-                float *v_conic_ptr = (float *)(v_conics) + 3 * g;
-                atomicAdd_system(v_conic_ptr, v_conic_local.x);
-                atomicAdd_system(v_conic_ptr + 1, v_conic_local.y);
-                atomicAdd_system(v_conic_ptr + 2, v_conic_local.z);
-
-                float *v_xy_ptr = (float *)(v_means2d) + 2 * g;
-                atomicAdd_system(v_xy_ptr, v_xy_local.x);
-                atomicAdd_system(v_xy_ptr + 1, v_xy_local.y);
-
-                if(v_means2d_abs != nullptr)
-                {
-                    float *v_xy_abs_ptr = (float *)(v_means2d_abs) + 2 * g;
-                    atomicAdd_system(v_xy_abs_ptr, v_xy_abs_local.x);
-                    atomicAdd_system(v_xy_abs_ptr + 1, v_xy_abs_local.y);
-                }
-
-                atomicAdd_system(v_opacities + g, v_opacity_local);
-            }
+            Reducer::accumulate(
+                warp,
+                id_batch,
+                t,
+                LocalGradients<CDIM>{v_rgb_local, v_conic_local, v_xy_local, v_xy_abs_local, v_opacity_local},
+                v_conics,
+                v_means2d,
+                v_means2d_abs,
+                v_colors,
+                v_opacities
+            );
         }
     }
+}
+
+// A 4x4 tile has only 16 threads. Use a matching cooperative group for
+// all reductions so no collective waits on lanes outside the block.
+template<uint32_t CDIM>
+static auto select_3dgs_bwd_kernel(uint32_t tile_size)
+{
+    return tile_size == 4 ? rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float, 16>
+                          : rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float, 32>;
 }
 
 void launch_rasterize_to_pixels_3dgs_bwd_kernel(
@@ -383,50 +605,47 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     auto launch_kernel = [&]<typename ChannelsT>()
     {
         constexpr uint32_t CDIM = ChannelsT::value;
+        auto kernel             = select_3dgs_bwd_kernel<CDIM>(tile_size);
 
         int64_t shmem_size
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
 
-        if(cudaFuncSetAttribute(
-               rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size
-           )
-           != cudaSuccess)
+        if(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size) != cudaSuccess)
         {
             AT_ERROR(
                 "Failed to set maximum shared memory size (requested ", shmem_size, " bytes), try lowering tile_size."
             );
         }
 
-        rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>
-            <<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
-                I,
-                N,
-                n_isects,
-                packed,
-                reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
-                reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
-                colors.const_data_ptr<float>(),
-                opacities.const_data_ptr<float>(),
-                backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr,
-                masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr,
-                image_width,
-                image_height,
-                tile_size,
-                tile_width,
-                tile_height,
-                0,
-                tile_offsets.const_data_ptr<int64_t>(),
-                flatten_ids.const_data_ptr<int32_t>(),
-                render_alphas.const_data_ptr<float>(),
-                last_ids.const_data_ptr<int32_t>(),
-                v_render_colors.const_data_ptr<float>(),
-                v_render_alphas.const_data_ptr<float>(),
-                v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
-                reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
-                reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
-                v_colors.data_ptr<float>(),
-                v_opacities.data_ptr<float>()
-            );
+        kernel<<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
+            I,
+            N,
+            n_isects,
+            packed,
+            reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
+            reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
+            colors.const_data_ptr<float>(),
+            opacities.const_data_ptr<float>(),
+            backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr,
+            masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr,
+            image_width,
+            image_height,
+            tile_size,
+            tile_width,
+            tile_height,
+            0,
+            tile_offsets.const_data_ptr<int64_t>(),
+            flatten_ids.const_data_ptr<int32_t>(),
+            render_alphas.const_data_ptr<float>(),
+            last_ids.const_data_ptr<int32_t>(),
+            v_render_colors.const_data_ptr<float>(),
+            v_render_alphas.const_data_ptr<float>(),
+            v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
+            reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
+            reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
+            v_colors.data_ptr<float>(),
+            v_opacities.data_ptr<float>()
+        );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     const bool dispatched = dispatch::dispatch(SupportedChannels{channels}, std::move(launch_kernel));
@@ -490,6 +709,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
     auto launch_kernels = [&]<typename ChannelsT>()
     {
         constexpr uint32_t CDIM = ChannelsT::value;
+        auto kernel             = select_3dgs_bwd_kernel<CDIM>(tile_size);
 
         int64_t shmem_size
             = tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
@@ -497,12 +717,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
         for(const auto device_id: c10::irange(c10::cuda::device_count()))
         {
             C10_CUDA_CHECK(cudaSetDevice(device_id));
-            if(cudaFuncSetAttribute(
-                   rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float>,
-                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                   shmem_size
-               )
-               != cudaSuccess)
+            if(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size) != cudaSuccess)
             {
                 AT_ERROR(
                     "Failed to set maximum shared memory size (requested ",
@@ -517,7 +732,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
             if(block_count > 0)
             {
                 dim3 grid = {static_cast<uint32_t>(block_count), 1, 1};
-                rasterize_to_pixels_3dgs_bwd_kernel<CDIM, float><<<grid, threads, shmem_size, stream>>>(
+                kernel<<<grid, threads, shmem_size, stream>>>(
                     I,
                     N,
                     n_isects,

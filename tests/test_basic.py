@@ -2695,6 +2695,99 @@ def test_rasterize_to_pixels(test_data, channels: int, batch_dims: Tuple[int, ..
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.skipif(not gsplat.has_3dgs(), reason="3DGS support isn't built in")
+@pytest.mark.parametrize(
+    "channels,tile_size,packed,absgrad",
+    [
+        (1, 16, False, False),  # one color and eight geometry terms
+        (3, 4, True, True),  # three batches of up to 16 intersections
+        (8, 4, False, True),  # one full 16-lane stripe
+        pytest.param(9, 4, False, True, id="9ch-4x4-lane-wrap"),
+        (21, 4, True, False),  # two stripes with a partial tail
+        (32, 4, True, True),  # three stripes
+        pytest.param(64, 4, False, True, id="64ch-4x4-fallback"),
+        (128, 4, False, True),  # nine stripes
+        (3, 16, False, False),
+        pytest.param(23, 16, True, True, id="23ch-16x16-partial-stripe"),
+        (24, 16, False, False),  # eight non-color terms + 24 colors fill one warp
+        (32, 16, True, False),  # eight colors spill into a second stripe
+        (32, 16, False, True),
+    ],
+)
+def test_rasterize_to_pixels_batched_warp_reduction(
+    channels: int, tile_size: int, packed: bool, absgrad: bool
+):
+    from gsplat.cuda._torch_impl import _rasterize_to_pixels
+    from gsplat.cuda._wrapper import rasterize_to_pixels
+
+    # Partial tiles leave inactive pixels in warps that still have work.
+    width, height, n = 7, 5, 33
+    ids = torch.arange(n, device=device, dtype=torch.int32)
+    means2d = torch.stack(
+        (1.1 + 1.5 * (ids % 4), 0.8 + 1.1 * ((ids // 4) % 4)), dim=-1
+    )[None]
+    conics = torch.tensor([0.38, 0.02, 0.41], device=device).repeat(1, n, 1)
+    colors = torch.linspace(0.2, 0.9, n * channels, device=device).reshape(
+        1, n, channels
+    )
+    opacities = torch.linspace(0.015, 0.03, n, device=device)[None]
+    backgrounds = torch.linspace(0.05, 0.15, channels, device=device)[None]
+    inputs = (means2d, conics, colors, opacities, backgrounds)
+    for tensor in inputs:
+        tensor.requires_grad_()
+
+    # Vary the intersection lists so an incorrect tile offset changes the result.
+    rows, cols = math.ceil(height / tile_size), math.ceil(width / tile_size)
+    lists = [ids[i:] for i in range(rows * cols)]
+    counts = torch.tensor([len(t) for t in lists], device=device)
+    offsets = (counts.cumsum(0) - counts).reshape(1, rows, cols)
+    args = (width, height, tile_size, offsets, torch.cat(lists))
+    params = tuple(t.squeeze(0) for t in inputs[:4]) if packed else inputs[:4]
+    rgb, alpha = rasterize_to_pixels(
+        *params, *args, backgrounds=backgrounds, packed=packed, absgrad=absgrad
+    )
+    ref_rgb, ref_alpha = _rasterize_to_pixels(
+        *inputs[:4], *args, backgrounds=backgrounds
+    )
+    torch.testing.assert_close(rgb, ref_rgb)
+    torch.testing.assert_close(alpha, ref_alpha)
+    assert torch.all(ref_alpha > 0)
+
+    # Each channel has a distinct, nonzero gradient to catch misrouted sums.
+    color_weights = torch.linspace(0.25, 1.25, channels, device=device)
+    pixel_weights = torch.linspace(0.1, 0.7, height * width, device=device).reshape(
+        1, height, width
+    )
+
+    def pixel_losses(render, opacity):
+        return ((render * color_weights).sum(-1) + opacity.squeeze(-1)) * pixel_weights
+
+    grads = torch.autograd.grad(pixel_losses(rgb, alpha).sum(), inputs)
+    ref_losses = pixel_losses(ref_rgb, ref_alpha)
+    assert hasattr(params[0], "absgrad") == absgrad
+    if absgrad:
+        # Take absolute values before summing contributions from different pixels.
+        expected_abs = torch.zeros_like(means2d)
+        for loss in ref_losses.flatten():
+            (pixel_grad,) = torch.autograd.grad(loss, means2d, retain_graph=True)
+            expected_abs += pixel_grad.abs()
+        torch.testing.assert_close(
+            params[0].absgrad,
+            expected_abs.squeeze(0) if packed else expected_abs,
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+    ref_grads = torch.autograd.grad(ref_losses.sum(), inputs)
+    assert torch.all(ref_grads[2] > 0)
+    names = ("means2d", "conics", "colors", "opacities", "backgrounds")
+    for name, actual, expected in zip(names, grads, ref_grads):
+        assert_grad_reference_close(
+            actual, expected, atol=1e-4, rtol=1e-4, max_rel_l2=5e-4, msg=name
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgs(), reason="3DGS support isn't built in")
 @pytest.mark.parametrize("tile_size", [4, 16])
 def test_rasterize_num_contributing_gaussians(tile_size: int):
     from gsplat.cuda._wrapper import (

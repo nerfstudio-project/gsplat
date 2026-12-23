@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -28,10 +31,11 @@ jobs:
   # spec and common setup steps carry YAML anchors (&name) that later jobs
   # reuse via aliases (*name).
   jit-test-debug:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
     runs-on: [self-hosted, linux, X64, gpu]
     timeout-minutes: 90
     container: &container-cuda
-      image: nvidia/cuda:12.9.0-devel-ubuntu24.04@sha256:f418bff454b1ac74a4d9d39279f2cf664fbb9b5d5f21de104b79745ea29bf2cb
+      image: &cuda-image nvidia/cuda:12.9.0-devel-ubuntu24.04@sha256:f418bff454b1ac74a4d9d39279f2cf664fbb9b5d5f21de104b79745ea29bf2cb
       options: --gpus all
       volumes:
         - gsplat-ccache:/ccache
@@ -86,6 +90,8 @@ jobs:
           pip download --dest $TORCH_DEPS --index-url $TORCH_INDEX torch==$TORCH_VERSION
           export PIP_FIND_LINKS=$TORCH_DEPS
           pip install --no-index "torch==$TORCH_VERSION"
+          # Fail before either build if PyTorch would skip the GPU tests.
+          python -c "import torch; print('PyTorch GPU:', torch.cuda.get_device_name())"
           # BUILD_NO_CUDA=1 skips the CUDA extensions build at install time; kernels are
           # compiled on first import (JIT jobs) or during 'pip wheel' (AOT jobs).
           BUILD_NO_CUDA=1 pip install -e .[dev]
@@ -96,28 +102,39 @@ jobs:
           ccache -s -v
 
   aot-test-release:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
     runs-on: [self-hosted, linux, X64, gpu]
     timeout-minutes: 90
     container: *container-cuda
-    env:
+    env: &wheel-env
       DEBUG: "0"
       VERBOSE: "1"
       # Mirror pytest.ini env entries needed by the explicit AOT build.
       GSPLAT_DISABLE_JIT: "1"
       BUILD_CAMERA_WRAPPERS: "1"
-      NUM_CHANNELS: "1,3,4,6,8,21,23,24,32,128"
+      NUM_CHANNELS: "1,3,4,6,8,9,21,23,24,32,64,128"
     steps:
       - *step-check-gpu
       - *step-check-disk
       - *step-install-system-deps
       - *step-checkout
       - *step-install-python-deps
-      - name: Build gsplat wheel
+      # Keep the JIT job on the toolkit's CUB to cover the fallback path.
+      - &step-setup-cccl
+        id: cccl
+        uses: ./.github/actions/setup-cccl
+      - &step-build-wheel
+        name: Build gsplat wheel with CCCL 3.4.0
+        env:
+          CCCL_FLAGS: ${{ steps.cccl.outputs.flags }}
         run: |
+          # Keep the include flags in ccache's command line and cache key.
+          export PYTORCH_NVCC="$PYTORCH_NVCC $CCCL_FLAGS"
           ccache -z
           pip wheel -v --no-build-isolation --no-deps --wheel-dir dist .
           ccache -s -v
-      - name: Install and test gsplat wheel
+      - &step-install-wheel
+        name: Install gsplat wheel
         run: |
           # Drop the editable install from the Python deps step so gsplat
           # resolves solely from the wheel
@@ -128,5 +145,134 @@ jobs:
           # Remove the source __init__.py so pytest imports the installed wheel,
           # not the source tree (pytest.ini sets pythonpath = .).
           rm gsplat/__init__.py
-          python -c "import gsplat; print('gsplat:', gsplat.__file__)"
-          pytest -sv
+          # The rasterization tests skip when their renderer is unavailable.
+          python - <<'PY'
+          import gsplat
+          from gsplat import csrc
+
+          print("gsplat:", gsplat.__file__, csrc.__file__)
+          assert gsplat.has_3dgs() and gsplat.has_3dgut(), "Both renderers are required"
+          PY
+      - name: Run gsplat tests
+        run: pytest -sv
+
+  # A maintainer stages the reviewed commit upstream and explicitly dispatches
+  # this workflow on ci/cccl-pr-<number>-<full SHA>. See docs/DEV.md.
+  # Never run this workflow in response to a fork's PR or review events.
+  approve-cccl:
+    if: >-
+      github.event_name == 'workflow_dispatch' && !github.event.repository.fork &&
+      startsWith(github.ref, 'refs/heads/ci/cccl-')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      attempt: ${{ steps.check.outputs.attempt }}
+    steps:
+      - id: check
+        name: Verify the maintainer and reviewed PR commit before allocating a GPU
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF" =~ ^refs/heads/ci/cccl-pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]]; then
+            echo "::error::Expected ci/cccl-pr-<number>-<full SHA>."
+            exit 1
+          fi
+          pr=${BASH_REMATCH[1]}
+          if [[ "${BASH_REMATCH[2]}" != "$GITHUB_SHA" || "$GITHUB_TRIGGERING_ACTOR" != "$GITHUB_ACTOR" ]]; then
+            echo "::error::Dispatch the exact reviewed commit as the approving maintainer."
+            exit 1
+          fi
+
+          repo="repos/$GITHUB_REPOSITORY"
+          role=$(gh api "$repo/collaborators/$GITHUB_ACTOR/permission" --jq .role_name)
+          if [[ "$role" != maintain && "$role" != admin ]]; then
+            echo "::error::A maintainer or admin must authorize GPU testing."
+            exit 1
+          fi
+          : "${GITHUB_ACTOR_ID:?Missing dispatching user ID}"
+          gh api "$repo/pulls/$pr" | jq -e '
+            .state == "open" and .draft == false and .base.ref == "main" and
+            .head.sha == env.GITHUB_SHA and .user.id != null and
+            (.user.id | tostring) != env.GITHUB_ACTOR_ID
+          ' || {
+            echo "::error::Expected the current head of an open PR to main from another author."
+            exit 1
+          }
+
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  cccl-pr:
+    name: CCCL 3.4.0 / 3DGS GPU tests
+    needs: approve-cccl
+    # A partial rerun must not reuse a previous attempt's authorization.
+    if: >-
+      needs.approve-cccl.outputs.sha == github.sha &&
+      needs.approve-cccl.outputs.attempt == github.run_attempt
+    runs-on: [self-hosted, linux, X64, gpu]
+    timeout-minutes: 90
+    # Keep reviewed PR builds out of the persistent main-branch caches.
+    container:
+      image: *cuda-image
+      options: --gpus all
+    env: *wheel-env
+    steps:
+      - *step-check-gpu
+      - *step-install-system-deps
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.approve-cccl.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - *step-install-python-deps
+      - *step-setup-cccl
+      - *step-build-wheel
+      - *step-install-wheel
+      - name: Test 3DGS warp reductions and fallbacks
+        env:
+          GPU_CI_XFAIL: "0"
+        run: |
+          pytest -sv --junitxml="$RUNNER_TEMP/cccl.xml" \
+            tests/test_basic.py::test_rasterize_to_pixels_batched_warp_reduction \
+            tests/test_basic.py::test_rasterize_to_pixels \
+            tests/test_basic.py::test_rasterize_to_pixels_3dgs_masked_tile_outputs_initialized
+          python - "$RUNNER_TEMP/cccl.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          passed = {
+              case.attrib["name"] for case in cases
+              if all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+          }
+          # Check the full matrix. A replacement parameter must not hide a
+          # missing width or fallback by keeping the same total test count.
+          required = set()
+          required.update(
+              f"test_rasterize_to_pixels_batched_warp_reduction[{case}]"
+              for case in (
+                  "1-16-False-False", "3-4-True-True", "8-4-False-True",
+                  "9ch-4x4-lane-wrap", "21-4-True-False", "32-4-True-True",
+                  "64ch-4x4-fallback", "128-4-False-True", "3-16-False-False",
+                  "23ch-16x16-partial-stripe", "24-16-False-False",
+                  "32-16-True-False", "32-16-False-True",
+              )
+          )
+          required.update(
+              f"test_rasterize_to_pixels[batch_dims{batch}-{width}]"
+              for batch in range(3) for width in (3, 32, 128)
+          )
+          required.update(
+              f"test_rasterize_to_pixels_3dgs_masked_tile_outputs_initialized[{images}-{packed}]"
+              for images in (1, 2) for packed in (False, True)
+          )
+          if passed != required or len(cases) != len(required):
+              sys.exit(
+                  f"Expected {len(required)} distinct 3DGS GPU passes, got {len(cases)} cases. "
+                  f"Missing: {sorted(required - passed)}. Unexpected: {sorted(passed - required)}"
+              )
+          PY
