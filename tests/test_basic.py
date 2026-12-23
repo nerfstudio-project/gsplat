@@ -4574,6 +4574,10 @@ def test_eval3d_unsafe_masked_tile_outputs_match_safe_outputs_on_active_tiles(
 
 @pytest.fixture
 def small_scene():
+    return _make_small_scene(tile_size=16)
+
+
+def _make_small_scene(tile_size: int, *, multiview: bool = False):
     from gsplat.cuda._wrapper import (
         fully_fused_projection_with_ut,
         isect_offset_encode,
@@ -4581,7 +4585,6 @@ def small_scene():
     )
 
     width = height = 32
-    tile_size = 16
     C = 1
     N = 4
 
@@ -4610,6 +4613,20 @@ def small_scene():
         dtype=torch.float32,
     )
 
+    if multiview:
+        # Two batches share geometry across cameras, but have different means.
+        C = 2
+        means = means.repeat(2, 1, 1)
+        means[1, :, 0] += 0.15
+        quats = quats.repeat(2, 1, 1)
+        scales = scales.repeat(2, 1, 1)
+        opacities = opacities.repeat(2, 1)
+        colors = colors.repeat(2, C, 1, 1)
+        viewmats = viewmats.repeat(2, C, 1, 1)
+        viewmats[:, 1, :3, 3] = torch.tensor([0.12, -0.05, 0.03], device=device)
+        Ks = Ks.repeat(2, C, 1, 1)
+        Ks[:, 1, 1, 1] = 22.0
+
     radii, means2d, depths, _, _ = fully_fused_projection_with_ut(
         means, quats, scales, opacities, viewmats, Ks, width, height
     )
@@ -4618,8 +4635,14 @@ def small_scene():
     _, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
-    isect_offsets = isect_offset_encode(isect_ids, C, tile_width, tile_height)
-    isect_offsets = isect_offsets.reshape(C, tile_height, tile_width)
+    image_dims = viewmats.shape[:-2]
+    isect_offsets = isect_offset_encode(
+        isect_ids, math.prod(image_dims), tile_width, tile_height
+    )
+    isect_offsets = isect_offsets.reshape(*image_dims, tile_height, tile_width)
+    opacities = opacities.unsqueeze(-2).expand(*image_dims, N).clone()
+    if multiview:
+        opacities[:, 1] *= 0.8
 
     assert flatten_ids.numel() > 0, "test setup must rasterize at least one Gaussian"
     return {
@@ -4627,7 +4650,7 @@ def small_scene():
         "quats": quats,
         "scales": scales,
         "colors": colors,
-        "opacities": opacities.unsqueeze(0).clone(),
+        "opacities": opacities,
         "viewmats": viewmats,
         "Ks": Ks,
         "width": width,
@@ -4636,6 +4659,127 @@ def small_scene():
         "isect_offsets": isect_offsets,
         "flatten_ids": flatten_ids,
     }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.skipif(not gsplat.has_3dgut(), reason="3DGUT support isn't built in")
+@pytest.mark.parametrize(
+    "channels,use_hit_distance,return_normals,use_rays",
+    [
+        pytest.param(1, False, False, False, id="scalar-color"),
+        pytest.param(1, True, False, False, id="depth-only"),
+        pytest.param(1, False, False, True, id="scalar-color-multiview-rays"),
+        pytest.param(1, True, False, True, id="depth-only-multiview-rays"),
+        pytest.param(3, False, True, False, id="rgb-normals"),
+        # 11 geometry and opacity gradients plus one per input color channel.
+        # Hit distance replaces the last color, so these pack 32 and 33 sums.
+        pytest.param(21, False, False, False, id="one-full-stripe"),
+        pytest.param(23, True, True, False, id="one-past-stripe"),
+        pytest.param(23, False, False, True, id="two-stripes-multiview-rays"),
+        pytest.param(32, False, True, False, id="two-stripes"),
+        pytest.param(64, False, False, False, id="component-fallback"),
+        pytest.param(128, False, False, False, id="five-stripes"),
+        pytest.param(128, True, True, False, id="five-stripes-hit-distance"),
+    ],
+)
+def test_rasterize_eval3d_parallel_batch_gradient_stripes(
+    channels: int, use_hit_distance: bool, return_normals: bool, use_rays: bool
+):
+    from gsplat.cuda._torch_impl_eval3d import _rasterize_to_pixels_eval3d
+    from gsplat.cuda._wrapper import rasterize_to_pixels_eval3d_extra
+
+    # The reduced CI build omits the 64-channel component fallback.
+    if channels == 64 and "64" not in os.getenv("NUM_CHANNELS", "64").split(","):
+        pytest.skip("64 channels were not selected for this build")
+
+    # Shrink two axes to exercise rotation gradients while keeping the
+    # fixture's tile intersections conservative.
+    # Keep wide features within the shared memory budget on smaller GPUs.
+    scene = _make_small_scene(tile_size=8 if channels >= 64 else 16, multiview=use_rays)
+    scales = scene["scales"] * torch.tensor([0.72, 0.88, 1.0], device=device)
+    opacities = scene["opacities"]
+    colors = torch.linspace(
+        0.1, 0.9, opacities.numel() * channels, device=device
+    ).reshape(*opacities.shape, channels)
+    inputs = (scene["means"], scene["quats"], scales, colors, opacities)
+    inputs = tuple(t.detach().requires_grad_() for t in inputs)
+    args = (
+        *inputs,
+        scene["viewmats"],
+        scene["Ks"],
+        scene["width"],
+        scene["height"],
+        scene["tile_size"],
+        scene["isect_offsets"],
+        scene["flatten_ids"],
+    )
+    rays = None
+    if use_rays:
+        from gsplat.cuda._torch_cameras import _BaseCameraModel
+        from gsplat.cuda._torch_impl_eval3d import _generate_rays
+
+        Ks = scene["Ks"].reshape(-1, 3, 3)
+        camera = _BaseCameraModel.create(
+            width=scene["width"],
+            height=scene["height"],
+            focal_lengths=Ks[:, [0, 1], [0, 1]],
+            principal_points=Ks[:, :2, 2],
+        )
+        rays = _generate_rays(
+            camera, scene["width"], scene["height"], scene["viewmats"].reshape(-1, 4, 4)
+        ).reshape(*opacities.shape[:-1], -1, 6)
+        inputs += (rays.requires_grad_(),)
+
+    kwargs = dict(
+        rays=rays,
+        backgrounds=torch.linspace(0.2, 0.6, channels, device=device).expand(
+            *opacities.shape[:-1], channels
+        ),
+        use_hit_distance=use_hit_distance,
+        return_normals=return_normals,
+    )
+    rgb, alpha, _, _, normals = rasterize_to_pixels_eval3d_extra(
+        *args, **kwargs, renderer_config=gsplat.RendererConfig_ParallelBatch()
+    )
+    assert (normals is not None) == return_normals
+    outputs = (rgb, alpha, normals) if return_normals else (rgb, alpha)
+    reference = _rasterize_to_pixels_eval3d(*args, **kwargs)
+    torch.testing.assert_close(outputs, reference, atol=1e-4, rtol=1e-4)
+    generator = torch.Generator(device=device).manual_seed(20260803 + channels)
+    weights = tuple(
+        torch.randn(t.shape, device=device, dtype=t.dtype, generator=generator)
+        for t in outputs
+    )
+    actual = torch.autograd.grad(outputs, inputs, weights)
+    expected = torch.autograd.grad(reference, inputs, weights)
+
+    # Each color must receive gradients except the slot replaced by depth.
+    for color_grad in (actual[3], expected[3]):
+        if use_hit_distance:
+            assert torch.count_nonzero(color_grad[..., -1]) == 0
+            color_grad = color_grad[..., :-1]
+        assert torch.all(color_grad.abs().sum(dim=-2) > 0)
+
+    if use_rays:
+        for name, grad, ref_grad in zip(
+            ("origin", "direction"), actual[-1].split(3, -1), expected[-1].split(3, -1)
+        ):
+            assert torch.all(ref_grad.abs().sum(dim=-2) > 0), name
+            torch.testing.assert_close(grad, ref_grad, atol=2e-4, rtol=1e-3)
+
+    names = ("means", "quats", "scales", "colors", "opacities")
+    for name, grad, ref_grad in zip(names, actual, expected):
+        assert_grad_reference_close(
+            grad,
+            ref_grad,
+            atol=2e-3 if name in ("means", "scales") else 2e-4,
+            rtol=0.04,
+            max_rel_l2=0.03,
+            max_rel_l1=0.03,
+            min_cosine=0.999,
+            max_signed_bias=0.03,
+            msg=f"parallel batch {name} gradient",
+        )
 
 
 class InputGrad(Enum):

@@ -27,6 +27,12 @@
 #    include <ATen/cuda/cub.h>
 #    include <c10/cuda/CUDAStream.h>
 #    include <cooperative_groups.h>
+#    if !defined(USE_ROCM)
+#        include <cub/version.cuh>
+#        if CUB_VERSION >= 300400
+#            include <cub/warp/warp_reduce_batched.cuh>
+#        endif
+#    endif
 #    include <cstdint>
 #    include <cuda/std/optional>
 
@@ -282,7 +288,7 @@ namespace
     };
 
     // The default reduces each component and writes the sums from lane 0.
-    template<uint32_t CDIM>
+    template<uint32_t CDIM, uint32_t WarpSize, uint32_t kRgbWriteCount>
     struct GradientReducer
     {
         template<typename WarpT, typename T>
@@ -334,6 +340,120 @@ namespace
             }
         }
     };
+
+#    if !defined(USE_ROCM) && CUB_VERSION >= 300400
+    // Use striped CUB reduction for short features and the 128-channel path.
+    template<uint32_t CDIM, uint32_t kRgbWriteCount>
+        requires(CDIM <= 32 || CDIM == 128)
+    struct GradientReducer<CDIM, 32, kRgbWriteCount>
+    {
+        static constexpr int kWarpSize = 32;
+
+        template<typename WarpT, typename T>
+        static __device__ __forceinline__ void accumulate(
+            WarpT &warp,
+            const int32_t *id_batch,
+            uint32_t t,
+            float (&v_rgb_local)[CDIM],
+            vec3 &v_mean_local,
+            vec3 &v_scale_local,
+            vec4 &v_quat_local,
+            float &v_opacity_local,
+            const GradientOutputs<T> &out
+        )
+        {
+            constexpr int kMean    = 0;
+            constexpr int kScale   = kMean + 3;
+            constexpr int kQuat    = kScale + 3;
+            constexpr int kOpacity = kQuat + 4;
+            constexpr int kColor   = kOpacity + 1;
+            constexpr int kCount   = kColor + kRgbWriteCount;
+            constexpr int kStripes = (kCount + kWarpSize - 1) / kWarpSize;
+            float gradients[kCount];
+            gradients[kMean]      = v_mean_local.x;
+            gradients[kMean + 1]  = v_mean_local.y;
+            gradients[kMean + 2]  = v_mean_local.z;
+            gradients[kScale]     = v_scale_local.x;
+            gradients[kScale + 1] = v_scale_local.y;
+            gradients[kScale + 2] = v_scale_local.z;
+            gradients[kQuat]      = v_quat_local.x;
+            gradients[kQuat + 1]  = v_quat_local.y;
+            gradients[kQuat + 2]  = v_quat_local.z;
+            gradients[kQuat + 3]  = v_quat_local.w;
+            gradients[kOpacity]   = v_opacity_local;
+#        pragma unroll
+            for(uint32_t k = 0; k < kRgbWriteCount; ++k)
+            {
+                gradients[kColor + k] = v_rgb_local[k];
+            }
+
+            using Reduce = cub::WarpReduceBatched<float, kCount, kWarpSize>;
+            typename Reduce::TempStorage storage;
+            static_assert(sizeof(storage) <= sizeof(cub::NullType), "expected register-only warp reduction");
+            float sums[kStripes];
+            Reduce(storage).SumToStriped(gradients, sums);
+
+            // Each lane keeps the same offset within every stripe.
+            // Geometry is shared across cameras. Colors and opacity are per view.
+            const int32_t isect_id = id_batch[t];
+            const uint32_t g       = out.geometry_index(isect_id);
+            const int lane         = warp.thread_rank();
+            // Wide features span several stripes. Unsigned bounds exclude
+            // geometry lanes in the first stripe and padding in the last.
+            if constexpr(kStripes > 2)
+            {
+#        pragma unroll
+                for(int stripe = 0; stripe < kStripes; ++stripe)
+                {
+                    const uint32_t color = stripe * kWarpSize + lane - kColor;
+                    if(color < kRgbWriteCount)
+                    {
+                        gpuAtomicAdd(out.colors + CDIM * isect_id + color, sums[stripe]);
+                    }
+                }
+            }
+            else if constexpr(kStripes == 2)
+            {
+                // Colors wrap once. Lanes below kColor own the second stripe.
+                const int color = (lane + kWarpSize - kColor) % kWarpSize;
+                if(color < kRgbWriteCount)
+                {
+                    gpuAtomicAdd(out.colors + CDIM * isect_id + color, lane < kColor ? sums[1] : sums[0]);
+                }
+            }
+            // For a single stripe, the first six lanes share one atomic
+            // instruction by selecting the mean or scale base pointer.
+            constexpr bool kCombineVec3 = kStripes == 1;
+            if(lane < (kCombineVec3 ? kQuat : kScale))
+            {
+                const bool is_scale = kCombineVec3 && lane >= kScale;
+                auto *vectors       = is_scale ? out.scales : out.means;
+                const int component = is_scale ? lane - kScale : lane;
+                gpuAtomicAdd(reinterpret_cast<float *>(vectors + g) + component, sums[0]);
+            }
+            else if(lane < kQuat)
+            {
+                gpuAtomicAdd(reinterpret_cast<float *>(out.scales + g) + (lane - kScale), sums[0]);
+            }
+            else if(lane < kOpacity)
+            {
+                gpuAtomicAdd(reinterpret_cast<float *>(out.quats + g) + (lane - kQuat), sums[0]);
+            }
+            else if(lane == kOpacity)
+            {
+                gpuAtomicAdd(out.opacities + isect_id, sums[0]);
+            }
+            else if constexpr(kStripes == 1)
+            {
+                if(lane < kCount)
+                {
+                    gpuAtomicAdd(out.colors + CDIM * isect_id + (lane - kColor), sums[0]);
+                }
+            }
+        }
+    };
+
+#    endif
 } // namespace
 
 // Gradient pass. Per-CTA: (1) batch_id decoded from grid x via binary
@@ -344,7 +464,7 @@ namespace
 //
 // Grid: 1D {total_batches, 1, 1}; each CTA's (tile_linear, batch_id) is decoded
 // via a binary search on batch_offsets in the preamble.
-template<uint32_t CDIM, bool ReturnNormals, bool UseHitDistance, typename scalar_t>
+template<uint32_t CDIM, bool ReturnNormals, bool UseHitDistance, typename scalar_t, bool ComputeRayGradients>
 __global__ void rasterize_gradient_bwd_kernel(
     const uint32_t B,
     const uint32_t C,
@@ -454,7 +574,7 @@ __global__ void rasterize_gradient_bwd_kernel(
     {
         rays += image_index * image_area * 6;
     }
-    if(v_rays != nullptr)
+    if(ComputeRayGradients && v_rays != nullptr)
     {
         v_rays += image_index * image_area * 6;
     }
@@ -657,8 +777,10 @@ __global__ void rasterize_gradient_bwd_kernel(
     float *rgbs_batch       = (float *)&quat_batch[block_size];
 
     const GradientOutputs<scalar_t> out{v_means, v_scales, v_quats, v_colors, v_opacities, C, N};
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-    const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
+    constexpr uint32_t kRgbWriteCount = UseHitDistance ? CDIM - 1u : CDIM;
+    constexpr int kWarpSize           = 32;
+    auto warp                         = cg::tiled_partition<kWarpSize>(block);
+    const int32_t warp_bin_final      = cg::reduce(warp, bin_final, cg::greater<int>());
 
     // ---- Batch walk: this CTA owns one front-aligned depth batch ----
     {
@@ -809,8 +931,8 @@ __global__ void rasterize_gradient_bwd_kernel(
             if(valid)
             {
                 // compute the current T for this gaussian
-                float ra                           = 1.0f / fmaxf(MIN_ONE_MINUS_ALPHA, 1.0f - alpha);
-                T                                 *= ra;
+                float ra         = 1.0f / fmaxf(MIN_ONE_MINUS_ALPHA, 1.0f - alpha);
+                T               *= ra;
                 // Per-Gaussian color VJP: v_rgb_local[k] = fac * v_render_c[k].
                 //
                 // Last-channel special case when UseHitDistance is on:
@@ -823,8 +945,7 @@ __global__ void rasterize_gradient_bwd_kernel(
                 // - The hit_distance VJP below pulls the depth-channel
                 //   gradient straight from v_render_c[CDIM-1], not from this
                 //   slot.
-                const float fac                    = alpha * T;
-                constexpr uint32_t kRgbWriteCount  = UseHitDistance ? CDIM - 1u : CDIM;
+                const float fac  = alpha * T;
 #    pragma unroll
                 for(uint32_t k = 0; k < kRgbWriteCount; ++k)
                 {
@@ -935,11 +1056,14 @@ __global__ void rasterize_gradient_bwd_kernel(
 
                     v_mean_local += -v_o_minus_mu;
 
-                    // Compute ray gradients
-                    // From o_minus_mu = ray_o - xyz, we get:
-                    v_ray_o += v_o_minus_mu;
-                    // From grd = Mt * ray_d, we get:
-                    v_ray_d += glm::transpose(Mt) * v_grd;
+                    // Skip per-intersection work in the no-ray-gradient specialization.
+                    if constexpr(ComputeRayGradients)
+                    {
+                        // o_minus_mu = ray_o - xyz, so origin and mean have opposite signs.
+                        v_ray_o += v_o_minus_mu;
+                        // grd = Mt * ray_d, so the backward pass applies the transpose.
+                        v_ray_d += glm::transpose(Mt) * v_grd;
+                    }
 
                     quat_scale_to_preci_half_vjp(quat, scale, R, glm::transpose(v_Mt), v_quat_local, v_scale_local);
                     v_opacity_local = vis * v_alpha;
@@ -977,14 +1101,14 @@ __global__ void rasterize_gradient_bwd_kernel(
                 }
             }
 
-            GradientReducer<CDIM>::accumulate(
+            GradientReducer<CDIM, kWarpSize, kRgbWriteCount>::accumulate(
                 warp, id_batch, t, v_rgb_local, v_mean_local, v_scale_local, v_quat_local, v_opacity_local, out
             );
         }
     }
 
     // v_rays: atomicAdd since multiple batches contribute per pixel.
-    if(v_rays != nullptr && pixel_valid)
+    if(ComputeRayGradients && v_rays != nullptr && pixel_valid)
     {
         float *vr = (float *)(v_rays) + 6 * pix_id;
         gpuAtomicAdd(vr + 0, v_ray_o.x);
@@ -1136,7 +1260,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_parallel_batch_bwd_kernel(
     TORCH_CHECK(batch_offsets.numel() == static_cast<int64_t>(num_tiles) + 1, "batch_offsets has wrong size");
 
     const bool return_normals = v_render_normals.has_value();
-    auto launch_kernel        = [&]<typename ChannelsT, typename ReturnNormalsT, typename UseHitDistanceT>()
+    auto launch_kernel
+        = [&]<typename ChannelsT, typename ReturnNormalsT, typename UseHitDistanceT, bool ComputeRayGradients>()
     {
         constexpr uint32_t CDIM       = ChannelsT::value;
         constexpr bool ReturnNormals  = static_cast<bool>(ReturnNormalsT::value);
@@ -1203,7 +1328,7 @@ void launch_rasterize_to_pixels_from_world_3dgs_parallel_batch_bwd_kernel(
         // CSR slot read per batch (the terminal slot).
         dim3 grad_grid = {static_cast<uint32_t>(total_batches), 1, 1};
         if(cudaFuncSetAttribute(
-               rasterize_gradient_bwd_kernel<CDIM, ReturnNormals, UseHitDistance, float>,
+               rasterize_gradient_bwd_kernel<CDIM, ReturnNormals, UseHitDistance, float, ComputeRayGradients>,
                cudaFuncAttributeMaxDynamicSharedMemorySize,
                shmem_size
            )
@@ -1211,7 +1336,7 @@ void launch_rasterize_to_pixels_from_world_3dgs_parallel_batch_bwd_kernel(
         {
             AT_ERROR("Failed to set shmem for gradient kernel (", shmem_size, " bytes).");
         }
-        rasterize_gradient_bwd_kernel<CDIM, ReturnNormals, UseHitDistance, float>
+        rasterize_gradient_bwd_kernel<CDIM, ReturnNormals, UseHitDistance, float, ComputeRayGradients>
             <<<grad_grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
                 B,
                 C,
@@ -1263,7 +1388,19 @@ void launch_rasterize_to_pixels_from_world_3dgs_parallel_batch_bwd_kernel(
         SupportedChannels{channels},
         dispatch::IntParam<0, 1>{return_normals ? 1 : 0},
         dispatch::IntParam<0, 1>{use_hit_distance ? 1 : 0},
-        std::move(launch_kernel)
+        [&]<typename C, typename Normals, typename Distance>()
+        {
+            // Limit the extra instantiations to scalar features, where
+            // the two ray accumulators account for a larger share of registers.
+            if constexpr(C::value == 1)
+            {
+                if(!v_rays.has_value())
+                {
+                    return launch_kernel.template operator()<C, Normals, Distance, false>();
+                }
+            }
+            launch_kernel.template operator()<C, Normals, Distance, true>();
+        }
     );
     TORCH_CHECK(dispatched, "dispatch failed: no matching compile-time instantiation for runtime parameters");
 }
