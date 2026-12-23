@@ -260,6 +260,82 @@ at::Tensor compute_bid_to_slot(
 // Pixel-coordinate resolution helper (shared with the fwd kernel) lives in
 // `RasterizeToPixelsFromWorld3DGS.cuh` as `compute_pixel_coords`.
 
+namespace
+{
+    template<typename T>
+    struct GradientOutputs
+    {
+        vec3 *means;
+        vec3 *scales;
+        vec4 *quats;
+        T *colors;
+        T *opacities;
+        uint32_t cameras;
+        uint32_t gaussians;
+
+        // Dense colors and opacity are per view. Geometry is shared across cameras.
+        __device__ __forceinline__ uint32_t geometry_index(int32_t isect_id) const
+        {
+            const uint32_t batch = isect_id / (cameras * gaussians);
+            return batch * gaussians + isect_id % gaussians;
+        }
+    };
+
+    // The default reduces each component and writes the sums from lane 0.
+    template<uint32_t CDIM>
+    struct GradientReducer
+    {
+        template<typename WarpT, typename T>
+        static __device__ __forceinline__ void accumulate(
+            WarpT &warp,
+            const int32_t *id_batch,
+            uint32_t t,
+            float (&v_rgb_local)[CDIM],
+            vec3 &v_mean_local,
+            vec3 &v_scale_local,
+            vec4 &v_quat_local,
+            float &v_opacity_local,
+            const GradientOutputs<T> &out
+        )
+        {
+            warpSum<CDIM>(v_rgb_local, warp);
+            warpSum(v_mean_local, warp);
+            warpSum(v_scale_local, warp);
+            warpSum(v_quat_local, warp);
+            warpSum(v_opacity_local, warp);
+            if(warp.thread_rank() == 0)
+            {
+                const int32_t isect_id = id_batch[t];
+                const uint32_t g       = out.geometry_index(isect_id);
+                float *v_rgb_ptr       = out.colors + CDIM * isect_id;
+#    pragma unroll
+                for(uint32_t k = 0; k < CDIM; ++k)
+                {
+                    gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
+                }
+
+                float *v_mean_ptr = reinterpret_cast<float *>(out.means) + 3 * g;
+                gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
+                gpuAtomicAdd(v_mean_ptr + 1, v_mean_local.y);
+                gpuAtomicAdd(v_mean_ptr + 2, v_mean_local.z);
+
+                float *v_scale_ptr = reinterpret_cast<float *>(out.scales) + 3 * g;
+                gpuAtomicAdd(v_scale_ptr, v_scale_local.x);
+                gpuAtomicAdd(v_scale_ptr + 1, v_scale_local.y);
+                gpuAtomicAdd(v_scale_ptr + 2, v_scale_local.z);
+
+                float *v_quat_ptr = reinterpret_cast<float *>(out.quats) + 4 * g;
+                gpuAtomicAdd(v_quat_ptr, v_quat_local.x);
+                gpuAtomicAdd(v_quat_ptr + 1, v_quat_local.y);
+                gpuAtomicAdd(v_quat_ptr + 2, v_quat_local.z);
+                gpuAtomicAdd(v_quat_ptr + 3, v_quat_local.w);
+
+                gpuAtomicAdd(out.opacities + isect_id, v_opacity_local);
+            }
+        }
+    };
+} // namespace
+
 // Gradient pass. Per-CTA: (1) batch_id decoded from grid x via binary
 // search on batch_offsets, (2) initial state materialised from the
 // fwd-persisted `fwd_batch_state` tensor via one CDIM dot + one vec3 dot
@@ -580,6 +656,7 @@ __global__ void rasterize_gradient_bwd_kernel(
     vec4 *quat_batch        = reinterpret_cast<vec4 *>(&scale_batch[block_size]);
     float *rgbs_batch       = (float *)&quat_batch[block_size];
 
+    const GradientOutputs<scalar_t> out{v_means, v_scales, v_quats, v_colors, v_opacities, C, N};
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
     const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
 
@@ -899,42 +976,10 @@ __global__ void rasterize_gradient_bwd_kernel(
                     normal_accum_dot += normal_render_dot * fac;
                 }
             }
-            warpSum<CDIM>(v_rgb_local, warp);
-            warpSum(v_mean_local, warp);
-            warpSum(v_scale_local, warp);
-            warpSum(v_quat_local, warp);
-            warpSum(v_opacity_local, warp);
-            if(warp.thread_rank() == 0)
-            {
-                int32_t isect_id  = id_batch[t];        // flatten index in [B * C * N] or [nnz]
-                int32_t isect_bid = isect_id / (C * N); // intersection batch index
-                // int32_t isect_cid = (isect_id / N) % C;   // intersection camera index
-                int32_t isect_gid = isect_id % N; // intersection gaussian index
-                float *v_rgb_ptr  = (float *)(v_colors) + CDIM * isect_id;
-#    pragma unroll
-                for(uint32_t k = 0; k < CDIM; ++k)
-                {
-                    gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
-                }
 
-                float *v_mean_ptr = (float *)(v_means) + 3 * (isect_bid * N + isect_gid);
-                gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
-                gpuAtomicAdd(v_mean_ptr + 1, v_mean_local.y);
-                gpuAtomicAdd(v_mean_ptr + 2, v_mean_local.z);
-
-                float *v_scale_ptr = (float *)(v_scales) + 3 * (isect_bid * N + isect_gid);
-                gpuAtomicAdd(v_scale_ptr, v_scale_local.x);
-                gpuAtomicAdd(v_scale_ptr + 1, v_scale_local.y);
-                gpuAtomicAdd(v_scale_ptr + 2, v_scale_local.z);
-
-                float *v_quat_ptr = (float *)(v_quats) + 4 * (isect_bid * N + isect_gid);
-                gpuAtomicAdd(v_quat_ptr, v_quat_local.x);
-                gpuAtomicAdd(v_quat_ptr + 1, v_quat_local.y);
-                gpuAtomicAdd(v_quat_ptr + 2, v_quat_local.z);
-                gpuAtomicAdd(v_quat_ptr + 3, v_quat_local.w);
-
-                gpuAtomicAdd(v_opacities + isect_id, v_opacity_local);
-            }
+            GradientReducer<CDIM>::accumulate(
+                warp, id_batch, t, v_rgb_local, v_mean_local, v_scale_local, v_quat_local, v_opacity_local, out
+            );
         }
     }
 
