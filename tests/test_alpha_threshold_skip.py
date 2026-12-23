@@ -96,17 +96,8 @@ def test_sigma_cutoff_matches_alpha_threshold_semantics():
     assert _fast_valid(float("inf"), 8.0) == _old_valid(float("inf"), 8.0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
-def test_rasterize_boundary_samples_match_scalar_reference():
-    from gsplat import (
-        isect_offset_encode,
-        isect_tiles,
-        rasterize_to_pixels,
-    )
-
-    device = torch.device("cuda:0")
+def _make_boundary_scene(device):
     width = height = 16
-    tile_size = 16
 
     # G1 is just above threshold at pixel (7, 5); G2 is just below at pixel
     # (12, 5); G3 sits exactly on the threshold at pixel (0, 0); G4/G5 are
@@ -179,25 +170,13 @@ def test_rasterize_boundary_samples_match_scalar_reference():
         [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]], device=device, dtype=torch.float32
     )
     radii = torch.full((1, 6, 2), 16, dtype=torch.int32, device=device)
+    return width, height, means2d, conics, colors, opacities, depths, radii
 
-    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
-        means2d, radii, depths, tile_size, 1, 1, n_images=1
-    )
-    isect_offsets = isect_offset_encode(isect_ids, 1, 1, 1)
-    colors_out, alphas_out = rasterize_to_pixels(
-        means2d,
-        conics,
-        colors,
-        opacities,
-        width,
-        height,
-        tile_size,
-        isect_offsets,
-        flatten_ids,
-    )
 
-    # Independent scalar reference using the original (unoptimized) predicate.
-    order = flatten_ids.detach().cpu().tolist()
+def _scalar_reference(width, height, means2d, conics, colors, opacities, depths):
+    # Every Gaussian covers this 16x16 scene, so the kernel order within every
+    # tile is the global depth order.
+    order = torch.argsort(depths[0]).detach().cpu().tolist()
     m = means2d[0].detach().cpu().numpy()
     c = conics[0].detach().cpu().numpy()
     col = colors[0].detach().cpu().numpy()
@@ -205,11 +184,13 @@ def test_rasterize_boundary_samples_match_scalar_reference():
 
     ref_colors = np.zeros((height, width, 3), dtype=np.float32)
     ref_alphas = np.zeros((height, width, 1), dtype=np.float32)
+    ref_counts = np.zeros((height, width), dtype=np.int32)
     for y in range(height):
         for x in range(width):
             px, py = float(x) + 0.5, float(y) + 0.5
             T = 1.0
             acc = np.zeros(3, dtype=np.float32)
+            count = 0
             for g in order:
                 dx = float(m[g, 0]) - px
                 dy = float(m[g, 1]) - py
@@ -224,8 +205,98 @@ def test_rasterize_boundary_samples_match_scalar_reference():
                     break
                 acc += (alpha * T) * col[g]
                 T = next_T
+                count += 1
             ref_colors[y, x] = acc
             ref_alphas[y, x, 0] = 1.0 - T
+            ref_counts[y, x] = count
+    return ref_colors, ref_alphas, ref_counts
+
+
+def _all_pixels(width, height, device):
+    rows, cols = torch.meshgrid(
+        torch.arange(height, device=device),
+        torch.arange(width, device=device),
+        indexing="ij",
+    )
+    pixels = torch.stack([rows.flatten(), cols.flatten()], dim=-1).to(torch.int32)
+    image_ids = torch.zeros((pixels.shape[0],), dtype=torch.int32, device=device)
+    return pixels.contiguous(), image_ids
+
+
+def _sparse_layout(means2d, radii, depths, pixels, image_ids, tile_size):
+    from gsplat import build_sparse_tile_layout, isect_tiles_sparse
+
+    width = height = 16
+    tw = th = math.ceil(width / tile_size)
+    (
+        active_tiles,
+        active_tile_mask,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+    ) = build_sparse_tile_layout(pixels, image_ids, 1, tile_size, tw, th)
+    tile_offsets, sparse_flatten = isect_tiles_sparse(
+        means2d,
+        radii,
+        depths,
+        active_tile_mask,
+        active_tiles,
+        1,
+        tile_size,
+        tw,
+        th,
+    )
+    return (
+        active_tiles,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        tile_offsets,
+        sparse_flatten,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
+@pytest.mark.parametrize("tile_size", [4, 16])
+def test_rasterize_boundary_samples_match_scalar_reference(tile_size):
+    from gsplat import (
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels,
+    )
+
+    device = torch.device("cuda:0")
+    (
+        width,
+        height,
+        means2d,
+        conics,
+        colors,
+        opacities,
+        depths,
+        radii,
+    ) = _make_boundary_scene(device)
+    tw = th = math.ceil(width / tile_size)
+
+    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        means2d, radii, depths, tile_size, tw, th, n_images=1
+    )
+    isect_offsets = isect_offset_encode(isect_ids, 1, tw, th)
+    colors_out, alphas_out = rasterize_to_pixels(
+        means2d,
+        conics,
+        colors,
+        opacities,
+        width,
+        height,
+        tile_size,
+        isect_offsets,
+        flatten_ids,
+    )
+
+    ref_colors, ref_alphas, _ = _scalar_reference(
+        width, height, means2d, conics, colors, opacities, depths
+    )
 
     torch.testing.assert_close(
         colors_out[0].cpu(),
@@ -242,12 +313,189 @@ def test_rasterize_boundary_samples_match_scalar_reference():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
+@pytest.mark.parametrize("tile_size", [4, 16])
+@pytest.mark.parametrize("subset", ["all", "one"])
+def test_sparse_boundary_matches_dense(tile_size, subset):
+    from gsplat import (
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels,
+        rasterize_to_pixels_sparse,
+    )
+
+    device = torch.device("cuda:0")
+    (
+        width,
+        height,
+        means2d,
+        conics,
+        colors,
+        opacities,
+        depths,
+        radii,
+    ) = _make_boundary_scene(device)
+    tw = th = math.ceil(width / tile_size)
+
+    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        means2d, radii, depths, tile_size, tw, th, n_images=1
+    )
+    isect_offsets = isect_offset_encode(isect_ids, 1, tw, th)
+    dense_colors, dense_alphas = rasterize_to_pixels(
+        means2d,
+        conics,
+        colors,
+        opacities,
+        width,
+        height,
+        tile_size,
+        isect_offsets,
+        flatten_ids,
+    )
+
+    if subset == "all":
+        pixels, image_ids = _all_pixels(width, height, device)
+    else:
+        pixels = torch.tensor([[5, 8]], dtype=torch.int32, device=device)
+        image_ids = torch.zeros((1,), dtype=torch.int32, device=device)
+    (
+        active_tiles,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        tile_offsets,
+        sparse_flatten,
+    ) = _sparse_layout(means2d, radii, depths, pixels, image_ids, tile_size)
+    sparse_colors, sparse_alphas = rasterize_to_pixels_sparse(
+        means2d,
+        conics,
+        colors,
+        opacities,
+        image_ids,
+        active_tiles,
+        tile_offsets,
+        sparse_flatten,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        width,
+        height,
+        tile_size,
+        tw,
+        th,
+    )
+
+    rows, cols = pixels[:, 0].long(), pixels[:, 1].long()
+    torch.testing.assert_close(
+        sparse_colors,
+        dense_colors[0, rows, cols],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(
+        sparse_alphas,
+        dense_alphas[0, rows, cols],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
+@pytest.mark.parametrize("tile_size", [4, 16])
+def test_contributing_boundary_matches_scalar(tile_size):
+    from gsplat import (
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_num_contributing_gaussians,
+        rasterize_num_contributing_gaussians_sparse,
+    )
+
+    device = torch.device("cuda:0")
+    (
+        width,
+        height,
+        means2d,
+        conics,
+        colors,
+        opacities,
+        depths,
+        radii,
+    ) = _make_boundary_scene(device)
+    tw = th = math.ceil(width / tile_size)
+
+    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        means2d, radii, depths, tile_size, tw, th, n_images=1
+    )
+    isect_offsets = isect_offset_encode(isect_ids, 1, tw, th)
+    dense_counts, dense_alphas = rasterize_num_contributing_gaussians(
+        means2d,
+        conics,
+        opacities,
+        isect_offsets,
+        flatten_ids,
+        width,
+        height,
+        tile_size,
+    )
+
+    _, ref_alphas, ref_counts = _scalar_reference(
+        width, height, means2d, conics, colors, opacities, depths
+    )
+    assert torch.equal(dense_counts[0].cpu(), torch.from_numpy(ref_counts)), (
+        dense_counts[0].cpu(),
+        ref_counts,
+    )
+    torch.testing.assert_close(
+        dense_alphas[0].cpu(),
+        torch.from_numpy(ref_alphas[..., 0]),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    pixels, image_ids = _all_pixels(width, height, device)
+    (
+        active_tiles,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        tile_offsets,
+        sparse_flatten,
+    ) = _sparse_layout(means2d, radii, depths, pixels, image_ids, tile_size)
+    sparse_counts, sparse_alphas = rasterize_num_contributing_gaussians_sparse(
+        means2d,
+        conics,
+        opacities,
+        active_tiles,
+        tile_offsets,
+        sparse_flatten,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        width,
+        height,
+        tile_size,
+        tw,
+        th,
+    )
+    rows, cols = pixels[:, 0].long(), pixels[:, 1].long()
+    assert torch.equal(sparse_counts, dense_counts[0, rows, cols])
+    torch.testing.assert_close(
+        sparse_alphas,
+        dense_alphas[0, rows, cols],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
 def test_rasterize_overflowing_det_keeps_valid_pixel():
     """Regression: overflow in conic det must not collapse the warp mask."""
     from gsplat import (
         isect_offset_encode,
         isect_tiles,
+        rasterize_num_contributing_gaussians,
+        rasterize_num_contributing_gaussians_sparse,
         rasterize_to_pixels,
+        rasterize_to_pixels_sparse,
     )
 
     device = torch.device("cuda:0")
@@ -261,7 +509,10 @@ def test_rasterize_overflowing_det_keeps_valid_pixel():
     depths = torch.ones((1, 1), device=device, dtype=torch.float32)
     radii = torch.full((1, 1, 2), 16, dtype=torch.int32, device=device)
 
-    _, isect_ids, flatten_ids = isect_tiles(
+    expected = torch.tensor(math.exp(-5.0), dtype=torch.float32)
+    assert float(expected) > ALPHA_THRESHOLD
+
+    _tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, 16, 1, 1, n_images=1
     )
     isect_offsets = isect_offset_encode(isect_ids, 1, 1, 1)
@@ -276,12 +527,80 @@ def test_rasterize_overflowing_det_keeps_valid_pixel():
         isect_offsets,
         flatten_ids,
     )
-
-    expected = torch.tensor(math.exp(-5.0), dtype=torch.float32)
-    assert float(expected) > ALPHA_THRESHOLD
     torch.testing.assert_close(
         alphas_out[0, 5, 8, 0].cpu(), expected, atol=1e-4, rtol=1e-4
     )
     torch.testing.assert_close(
         colors_out[0, 5, 8].cpu(), expected.expand(3), atol=1e-4, rtol=1e-4
+    )
+
+    counts, contrib_alphas = rasterize_num_contributing_gaussians(
+        means2d,
+        conics,
+        opacities,
+        isect_offsets,
+        flatten_ids,
+        16,
+        16,
+        16,
+    )
+    assert int(counts[0, 5, 8]) == 1
+    torch.testing.assert_close(
+        contrib_alphas[0, 5, 8].cpu(), expected, atol=1e-4, rtol=1e-4
+    )
+
+    pixels, image_ids = _all_pixels(16, 16, device)
+    (
+        active_tiles,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        tile_offsets,
+        sparse_flatten,
+    ) = _sparse_layout(means2d, radii, depths, pixels, image_ids, 16)
+    sparse_colors, sparse_alphas = rasterize_to_pixels_sparse(
+        means2d,
+        conics,
+        colors,
+        opacities,
+        image_ids,
+        active_tiles,
+        tile_offsets,
+        sparse_flatten,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        16,
+        16,
+        16,
+        1,
+        1,
+    )
+    idx = 5 * 16 + 8
+    torch.testing.assert_close(
+        sparse_alphas[idx, 0].cpu(), expected, atol=1e-4, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        sparse_colors[idx].cpu(), expected.expand(3), atol=1e-4, rtol=1e-4
+    )
+
+    sparse_counts, sparse_contrib_alphas = rasterize_num_contributing_gaussians_sparse(
+        means2d,
+        conics,
+        opacities,
+        active_tiles,
+        tile_offsets,
+        sparse_flatten,
+        tile_pixel_mask,
+        tile_pixel_cumsum,
+        pixel_map,
+        16,
+        16,
+        16,
+        1,
+        1,
+    )
+    assert int(sparse_counts[idx]) == 1
+    torch.testing.assert_close(
+        sparse_contrib_alphas[idx].cpu(), expected, atol=1e-4, rtol=1e-4
     )
