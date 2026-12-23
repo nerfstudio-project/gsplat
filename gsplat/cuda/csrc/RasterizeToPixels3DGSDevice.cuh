@@ -134,8 +134,14 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     const vec3 &conic, const vec2 &mean, const float opac, const uint32_t tile_col, const uint32_t tile_row
 )
 {
-    constexpr uint32_t WARPS    = (CTA_SIZE + 31u) / 32u;
-    constexpr uint32_t ALL      = (WARPS >= 32u) ? 0xFFFFFFFFu : ((1u << WARPS) - 1u);
+    constexpr uint32_t WARPS = (CTA_SIZE + 31u) / 32u;
+    constexpr uint32_t ALL   = (WARPS >= 32u) ? 0xFFFFFFFFu : ((1u << WARPS) - 1u);
+    // Pixel centers are float32; tile origins past 2^24 pixels (2^20 tiles at
+    // tile size 16) lose integer exactness, so fall back conservatively there.
+    if(tile_col >= (1u << 20) || tile_row >= (1u << 20))
+    {
+        return ALL;
+    }
     // Conservative guard constants for float32 error analysis.
     constexpr float FLOAT_EPS   = 1.1920928955078125e-7f;
     constexpr float DET_ULPS    = 64.f;
