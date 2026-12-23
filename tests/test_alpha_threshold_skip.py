@@ -239,3 +239,49 @@ def test_rasterize_boundary_samples_match_scalar_reference():
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="rasterizer is CUDA-only")
+def test_rasterize_overflowing_det_keeps_valid_pixel():
+    """Regression: overflow in conic det must not collapse the warp mask."""
+    from gsplat import (
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels,
+    )
+
+    device = torch.device("cuda:0")
+    means2d = torch.tensor([[[8.4, 5.5]]], device=device, dtype=torch.float32)
+    # det = 1000 * 1e36 overflows float32 to +inf. The pixel (8, 5) still has
+    # sigma = 0.5 * 1000 * 0.1^2 = 5.0 < log(1 / ALPHA_THRESHOLD), so it is a
+    # valid contributor in the original predicate.
+    conics = torch.tensor([[[1000.0, 0.0, 1e36]]], device=device, dtype=torch.float32)
+    colors = torch.ones((1, 1, 3), device=device, dtype=torch.float32)
+    opacities = torch.ones((1, 1), device=device, dtype=torch.float32)
+    depths = torch.ones((1, 1), device=device, dtype=torch.float32)
+    radii = torch.full((1, 1, 2), 16, dtype=torch.int32, device=device)
+
+    _, isect_ids, flatten_ids = isect_tiles(
+        means2d, radii, depths, 16, 1, 1, n_images=1
+    )
+    isect_offsets = isect_offset_encode(isect_ids, 1, 1, 1)
+    colors_out, alphas_out = rasterize_to_pixels(
+        means2d,
+        conics,
+        colors,
+        opacities,
+        16,
+        16,
+        16,
+        isect_offsets,
+        flatten_ids,
+    )
+
+    expected = torch.tensor(math.exp(-5.0), dtype=torch.float32)
+    assert float(expected) > ALPHA_THRESHOLD
+    torch.testing.assert_close(
+        alphas_out[0, 5, 8, 0].cpu(), expected, atol=1e-4, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        colors_out[0, 5, 8].cpu(), expected.expand(3), atol=1e-4, rtol=1e-4
+    )

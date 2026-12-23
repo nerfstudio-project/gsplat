@@ -84,6 +84,15 @@ __device__ __forceinline__ float quadratic_min_fixed_y(
     return a * xstar * xstar + 2.f * b * xstar * y + c * y * y;
 }
 
+__device__ __forceinline__ float quadratic_abs_bound_over_rect(
+    const float a, const float b, const float c, const float x0, const float x1, const float y0, const float y1
+)
+{
+    const float mdx = fmaxf(fabsf(x0), fabsf(x1));
+    const float mdy = fmaxf(fabsf(y0), fabsf(y1));
+    return fabsf(a) * mdx * mdx + 2.f * fabsf(b) * mdx * mdy + fabsf(c) * mdy * mdy;
+}
+
 __device__ __forceinline__ float min_quadratic_over_rect(
     const float a, const float b, const float c, const float x0, const float x1, const float y0, const float y1
 )
@@ -132,13 +141,16 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     }
     if(opac < ALPHA_THRESHOLD)
     {
-        return 0u;
+        // Keep the conservative fallback here: finite inputs can still make
+        // the per-pixel conic arithmetic overflow to NaN, which the original
+        // predicate treats differently from a clean numerical rejection.
+        return ALL;
     }
     const float a   = conic.x;
     const float b   = conic.y;
     const float c   = conic.z;
     const float det = a * c - b * b;
-    if(!(a > 0.f) || !(c > 0.f) || !(det > 0.f))
+    if(!(a > 0.f) || !(c > 0.f) || !(det > 0.f) || !isfinite(det))
     {
         return ALL;
     }
@@ -148,19 +160,34 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
         return ALL; // huge opacity (all active) or pathological fallback
     }
     const float sigma_limit = cutoff + ALPHA_THRESHOLD_SIGMA_MARGIN;
-    if(sigma_limit < 0.f)
+    if(!isfinite(sigma_limit) || sigma_limit < 0.f)
     {
-        return 0u;
+        return ALL;
     }
     const float x_ext2 = 2.f * sigma_limit * c / det;
     const float y_ext2 = 2.f * sigma_limit * a / det;
-    if(!(x_ext2 >= 0.f) || !(y_ext2 >= 0.f))
+    if(!(x_ext2 >= 0.f) || !(y_ext2 >= 0.f) || !isfinite(x_ext2) || !isfinite(y_ext2))
     {
         return ALL;
     }
     const float x_ext = sqrtf(x_ext2);
     const float y_ext = sqrtf(y_ext2);
     if(!isfinite(x_ext) || !isfinite(y_ext))
+    {
+        return ALL;
+    }
+    // Guard the whole tile once: if the conic quadratic can overflow for any
+    // pixel in this tile, keep every warp (finite inputs can still produce
+    // NaN/overflow intermediate arithmetic). The 1e37 headroom keeps partial
+    // sums safely finite as well.
+    const float tile_x0      = static_cast<float>(tile_col) * static_cast<float>(TILE_SIZE) + 0.5f;
+    const float tile_x1      = tile_x0 + static_cast<float>(TILE_SIZE - 1);
+    const float tile_y0      = static_cast<float>(tile_row) * static_cast<float>(TILE_SIZE) + 0.5f;
+    const float tile_y1      = tile_y0 + static_cast<float>(TILE_SIZE - 1);
+    const float tile_q_bound = quadratic_abs_bound_over_rect(
+        a, b, c, tile_x0 - mean.x, tile_x1 - mean.x, tile_y0 - mean.y, tile_y1 - mean.y
+    );
+    if(!(tile_q_bound < 1e37f))
     {
         return ALL;
     }
@@ -179,7 +206,11 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
         const float t_limit = 2.f * sigma_limit;
         // Small guard for the min-over-rect evaluation; prefer keeping a warp.
         const float t_guard = t_limit * 1.00001f + 1e-5f;
-        uint32_t mask       = 0u;
+        if(!isfinite(t_guard))
+        {
+            return ALL;
+        }
+        uint32_t mask = 0u;
 #pragma unroll
         for(uint32_t w = 0; w < 8u; ++w)
         {
@@ -193,7 +224,7 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
             }
             const float q_min
                 = min_quadratic_over_rect(a, b, c, wx0 - mean.x, wx1 - mean.x, wy0 - mean.y, wy1 - mean.y);
-            if(q_min <= t_guard)
+            if(!isfinite(q_min) || q_min <= t_guard)
             {
                 mask |= (1u << w);
             }
@@ -208,7 +239,11 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
         const float base_y  = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
         const float t_limit = 2.f * sigma_limit;
         const float t_guard = t_limit * 1.00001f + 1e-5f;
-        uint32_t mask       = 0u;
+        if(!isfinite(t_guard))
+        {
+            return ALL;
+        }
+        uint32_t mask = 0u;
 #pragma unroll
         for(uint32_t w = 0; w < 2u; ++w)
         {
@@ -218,7 +253,7 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
             const float wy1 = wy0 + 7.f;
             const float q_min
                 = min_quadratic_over_rect(a, b, c, wx0 - mean.x, wx1 - mean.x, wy0 - mean.y, wy1 - mean.y);
-            if(q_min <= t_guard)
+            if(!isfinite(q_min) || q_min <= t_guard)
             {
                 mask |= (1u << w);
             }
