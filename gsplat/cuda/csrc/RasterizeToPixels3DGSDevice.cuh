@@ -119,8 +119,14 @@ __device__ __forceinline__ float min_quadratic_over_rect(
 // at most t; if not, the entire warp can skip the Gaussian (including its
 // shared-memory loads and __expf). Positive-definite conics make q convex, so
 // the minimum over a rectangle is found on an edge (or at the origin).
-// Non-finite/degenerate inputs conservatively mark every warp active. An
-// entire tile outside the cut can only be reached through the 4x4/16x16
+//
+// Non-finite/degenerate/ill-conditioned inputs and finite inputs whose
+// arithmetic could overflow or lose precision in a cancellation-heavy conic
+// conservatively mark every warp active. In particular, the per-warp test
+// widens the threshold by a bound proportional to the largest absolute conic
+// term in the tile, covering float32 roundoff in both the mask evaluation and
+// the original per-pixel sigma evaluation (the latter may use FMA/fast-math).
+// An entire tile outside the cut can only be reached through the 4x4/16x16
 // kernel's warp mapping; the exact per-warp tile rectangles are defined by
 // the same mapping used in the kernels.
 template<uint32_t TILE_SIZE, uint32_t CTA_SIZE>
@@ -128,8 +134,16 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     const vec3 &conic, const vec2 &mean, const float opac, const uint32_t tile_col, const uint32_t tile_row
 )
 {
-    constexpr uint32_t WARPS = (CTA_SIZE + 31u) / 32u;
-    constexpr uint32_t ALL   = (WARPS >= 32u) ? 0xFFFFFFFFu : ((1u << WARPS) - 1u);
+    constexpr uint32_t WARPS    = (CTA_SIZE + 31u) / 32u;
+    constexpr uint32_t ALL      = (WARPS >= 32u) ? 0xFFFFFFFFu : ((1u << WARPS) - 1u);
+    // Conservative guard constants for float32 error analysis.
+    constexpr float FLOAT_EPS   = 1.1920928955078125e-7f;
+    constexpr float DET_ULPS    = 64.f;
+    constexpr float Q_ULPS      = 64.f;
+    constexpr float BBOX_DET_FR = 1e-3f;
+    constexpr float BBOX_PAD    = 1.01f;
+    constexpr float BBOX_MIN    = 1e-3f;
+
     if(!isfinite(opac)
        || !isfinite(mean.x)
        || !isfinite(mean.y)
@@ -146,11 +160,19 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
         // predicate treats differently from a clean numerical rejection.
         return ALL;
     }
-    const float a   = conic.x;
-    const float b   = conic.y;
-    const float c   = conic.z;
-    const float det = a * c - b * b;
-    if(!(a > 0.f) || !(c > 0.f) || !(det > 0.f) || !isfinite(det))
+    const float a        = conic.x;
+    const float b        = conic.y;
+    const float c        = conic.z;
+    const float ac       = a * c;
+    const float b2       = b * b;
+    const float det      = ac - b2;
+    const float scale_sq = ac + b2;
+    if(!(a > 0.f)
+       || !(c > 0.f)
+       || !(det > 0.f)
+       || !isfinite(det)
+       || !isfinite(scale_sq)
+       || !(det > DET_ULPS * FLOAT_EPS * scale_sq))
     {
         return ALL;
     }
@@ -164,32 +186,61 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     {
         return ALL;
     }
-    const float x_ext2 = 2.f * sigma_limit * c / det;
-    const float y_ext2 = 2.f * sigma_limit * a / det;
-    if(!(x_ext2 >= 0.f) || !(y_ext2 >= 0.f) || !isfinite(x_ext2) || !isfinite(y_ext2))
-    {
-        return ALL;
-    }
-    const float x_ext = sqrtf(x_ext2);
-    const float y_ext = sqrtf(y_ext2);
-    if(!isfinite(x_ext) || !isfinite(y_ext))
-    {
-        return ALL;
-    }
-    // Guard the whole tile once: if the conic quadratic can overflow for any
-    // pixel in this tile, keep every warp (finite inputs can still produce
-    // NaN/overflow intermediate arithmetic). The 1e37 headroom keeps partial
-    // sums safely finite as well.
-    const float tile_x0      = static_cast<float>(tile_col) * static_cast<float>(TILE_SIZE) + 0.5f;
-    const float tile_x1      = tile_x0 + static_cast<float>(TILE_SIZE - 1);
-    const float tile_y0      = static_cast<float>(tile_row) * static_cast<float>(TILE_SIZE) + 0.5f;
-    const float tile_y1      = tile_y0 + static_cast<float>(TILE_SIZE - 1);
-    const float tile_q_bound = quadratic_abs_bound_over_rect(
+
+    // Guard the whole tile once. `tile_q_bound` bounds the absolute sum of
+    // conic terms for any pixel in the tile; it both rejects arithmetic that
+    // could overflow to NaN and sizes the roundoff allowance folded into the
+    // effective threshold. The 1e37 cap leaves headroom for partial sums.
+    const float tile_x0          = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
+    const float tile_x1          = tile_x0 + static_cast<float>(TILE_SIZE - 1);
+    const float tile_y0          = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
+    const float tile_y1          = tile_y0 + static_cast<float>(TILE_SIZE - 1);
+    const float tile_q_bound_raw = quadratic_abs_bound_over_rect(
         a, b, c, tile_x0 - mean.x, tile_x1 - mean.x, tile_y0 - mean.y, tile_y1 - mean.y
     );
-    if(!(tile_q_bound < 1e37f))
+    if(!(tile_q_bound_raw < 1e37f) || !isfinite(tile_q_bound_raw))
     {
         return ALL;
+    }
+    const float tile_q_bound = tile_q_bound_raw * BBOX_PAD + 1e-6f;
+    const float t_roundoff   = Q_ULPS * FLOAT_EPS * tile_q_bound;
+    const float t_eff        = 2.f * sigma_limit + t_roundoff;
+    if(!isfinite(t_eff) || t_eff < 0.f)
+    {
+        return ALL;
+    }
+    // Extra small guard for the min-over-rect evaluation; prefer keeping a warp.
+    const float t_guard = t_eff * 1.00001f + 1e-5f;
+    if(!isfinite(t_guard))
+    {
+        return ALL;
+    }
+
+    // Optional axis-extent pruning is only enabled for reasonably conditioned
+    // conics; the extents use the widened effective threshold and are inflated
+    // to cover float32 rounding and determinant error. Ill-conditioned conics
+    // skip this shortcut and are handled by the quadratic-minimum test alone.
+    bool bbox_ok = false;
+    float x_ext  = 0.f;
+    float y_ext  = 0.f;
+    if constexpr(!(CTA_SIZE == 64u && TILE_SIZE == 16u))
+    {
+        if(det > BBOX_DET_FR * ac)
+        {
+            const float x_ext2 = t_eff * c / det;
+            const float y_ext2 = t_eff * a / det;
+            if(x_ext2 >= 0.f && y_ext2 >= 0.f && isfinite(x_ext2) && isfinite(y_ext2))
+            {
+                const float xe = sqrtf(x_ext2) * BBOX_PAD + BBOX_MIN;
+                const float ye = sqrtf(y_ext2) * BBOX_PAD + BBOX_MIN;
+                if(isfinite(xe) && isfinite(ye))
+                {
+                    x_ext   = xe;
+                    y_ext   = ye;
+                    bbox_ok = true;
+                }
+            }
+        }
     }
 
     if constexpr(CTA_SIZE == 256u && TILE_SIZE == 16u)
@@ -197,20 +248,13 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
         // 4 warp rows x 2 warp columns; each warp owns a 4x8 pixel block.
         // thread mapping: warp = tid>>5; lane = tid&31;
         //   wx = (warp & 1)*8 + (lane & 7), wy = (warp >> 1)*4 + (lane >> 3)
-        const float base_x  = static_cast<float>(tile_col * TILE_SIZE);
-        const float base_y  = static_cast<float>(tile_row * TILE_SIZE);
-        const float x_lo    = mean.x - x_ext;
-        const float x_hi    = mean.x + x_ext;
-        const float y_lo    = mean.y - y_ext;
-        const float y_hi    = mean.y + y_ext;
-        const float t_limit = 2.f * sigma_limit;
-        // Small guard for the min-over-rect evaluation; prefer keeping a warp.
-        const float t_guard = t_limit * 1.00001f + 1e-5f;
-        if(!isfinite(t_guard))
-        {
-            return ALL;
-        }
-        uint32_t mask = 0u;
+        const float base_x = static_cast<float>(tile_col * TILE_SIZE);
+        const float base_y = static_cast<float>(tile_row * TILE_SIZE);
+        const float x_lo   = mean.x - x_ext;
+        const float x_hi   = mean.x + x_ext;
+        const float y_lo   = mean.y - y_ext;
+        const float y_hi   = mean.y + y_ext;
+        uint32_t mask      = 0u;
 #pragma unroll
         for(uint32_t w = 0; w < 8u; ++w)
         {
@@ -218,7 +262,7 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
             const float wy0 = base_y + static_cast<float>((w >> 1u) * 4u) + 0.5f;
             const float wx1 = wx0 + 7.f;
             const float wy1 = wy0 + 3.f;
-            if(wx1 < x_lo || wx0 > x_hi || wy1 < y_lo || wy0 > y_hi)
+            if(bbox_ok && (wx1 < x_lo || wx0 > x_hi || wy1 < y_lo || wy0 > y_hi))
             {
                 continue;
             }
@@ -235,15 +279,9 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     {
         // 2 warp rows x 1 warp column; each warp owns an 8x16 pixel block and
         // the kernel maps warp 0 to tile rows 0..7, warp 1 to rows 8..15.
-        const float base_x  = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
-        const float base_y  = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
-        const float t_limit = 2.f * sigma_limit;
-        const float t_guard = t_limit * 1.00001f + 1e-5f;
-        if(!isfinite(t_guard))
-        {
-            return ALL;
-        }
-        uint32_t mask = 0u;
+        const float base_x = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
+        const float base_y = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
+        uint32_t mask      = 0u;
 #pragma unroll
         for(uint32_t w = 0; w < 2u; ++w)
         {
@@ -262,6 +300,10 @@ __device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
     }
     else if constexpr(CTA_SIZE == 16u && TILE_SIZE == 4u)
     {
+        if(!bbox_ok)
+        {
+            return ALL;
+        }
         const float base_x = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
         const float base_y = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
         const float wx1    = base_x + static_cast<float>(TILE_SIZE - 1);
