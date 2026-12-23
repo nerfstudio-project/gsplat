@@ -38,6 +38,77 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 
 namespace cg = cooperative_groups;
 
+namespace
+{
+    // Reference the per-thread gradients so warpSum can reduce them in place.
+    template<uint32_t CDIM>
+    struct LocalGradients
+    {
+        float (&rgb)[CDIM];
+        vec3 &conic;
+        vec2 &xy;
+        vec2 &xy_abs;
+        float &opacity;
+    };
+
+    // The default reduces each component and writes the sums from lane 0.
+    template<uint32_t CDIM>
+    struct GradientReducer
+    {
+        template<typename WarpT, typename T>
+        static __device__ __forceinline__ void accumulate(
+            WarpT &warp,
+            const int32_t *id_batch,
+            uint32_t t,
+            const LocalGradients<CDIM> &local,
+            vec3 *conics,
+            vec2 *means,
+            vec2 *abs_means,
+            T *colors,
+            T *opacities
+        )
+        {
+            warpSum<CDIM>(local.rgb, warp);
+            warpSum(local.conic, warp);
+            warpSum(local.xy, warp);
+            if(abs_means != nullptr)
+            {
+                warpSum(local.xy_abs, warp);
+            }
+            warpSum(local.opacity, warp);
+            if(warp.thread_rank() == 0)
+            {
+                const int32_t g = id_batch[t]; // Flattened index in [I * N] or [nnz].
+
+                float *v_rgb_ptr = colors + CDIM * g;
+#    pragma unroll
+                for(uint32_t k = 0; k < CDIM; ++k)
+                {
+                    atomicAdd_system(v_rgb_ptr + k, local.rgb[k]);
+                }
+
+                float *v_conic_ptr = reinterpret_cast<float *>(conics) + 3 * g;
+                atomicAdd_system(v_conic_ptr, local.conic.x);
+                atomicAdd_system(v_conic_ptr + 1, local.conic.y);
+                atomicAdd_system(v_conic_ptr + 2, local.conic.z);
+
+                float *v_xy_ptr = reinterpret_cast<float *>(means) + 2 * g;
+                atomicAdd_system(v_xy_ptr, local.xy.x);
+                atomicAdd_system(v_xy_ptr + 1, local.xy.y);
+
+                if(abs_means != nullptr)
+                {
+                    float *v_xy_abs_ptr = reinterpret_cast<float *>(abs_means) + 2 * g;
+                    atomicAdd_system(v_xy_abs_ptr, local.xy_abs.x);
+                    atomicAdd_system(v_xy_abs_ptr + 1, local.xy_abs.y);
+                }
+
+                atomicAdd_system(opacities + g, local.opacity);
+            }
+        }
+    };
+} // namespace
+
 template<uint32_t CDIM, typename scalar_t>
 __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const uint32_t I,
@@ -282,42 +353,18 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     buffer[k] += rgbs_batch[t * CDIM + k] * fac;
                 }
             }
-            warpSum<CDIM>(v_rgb_local, warp);
-            warpSum(v_conic_local, warp);
-            warpSum(v_xy_local, warp);
-            if(v_means2d_abs != nullptr)
-            {
-                warpSum(v_xy_abs_local, warp);
-            }
-            warpSum(v_opacity_local, warp);
-            if(warp.thread_rank() == 0)
-            {
-                int32_t g        = id_batch[t]; // flatten index in [I * N] or [nnz]
-                float *v_rgb_ptr = (float *)(v_colors) + CDIM * g;
-#    pragma unroll
-                for(uint32_t k = 0; k < CDIM; ++k)
-                {
-                    atomicAdd_system(v_rgb_ptr + k, v_rgb_local[k]);
-                }
 
-                float *v_conic_ptr = (float *)(v_conics) + 3 * g;
-                atomicAdd_system(v_conic_ptr, v_conic_local.x);
-                atomicAdd_system(v_conic_ptr + 1, v_conic_local.y);
-                atomicAdd_system(v_conic_ptr + 2, v_conic_local.z);
-
-                float *v_xy_ptr = (float *)(v_means2d) + 2 * g;
-                atomicAdd_system(v_xy_ptr, v_xy_local.x);
-                atomicAdd_system(v_xy_ptr + 1, v_xy_local.y);
-
-                if(v_means2d_abs != nullptr)
-                {
-                    float *v_xy_abs_ptr = (float *)(v_means2d_abs) + 2 * g;
-                    atomicAdd_system(v_xy_abs_ptr, v_xy_abs_local.x);
-                    atomicAdd_system(v_xy_abs_ptr + 1, v_xy_abs_local.y);
-                }
-
-                atomicAdd_system(v_opacities + g, v_opacity_local);
-            }
+            GradientReducer<CDIM>::accumulate(
+                warp,
+                id_batch,
+                t,
+                LocalGradients<CDIM>{v_rgb_local, v_conic_local, v_xy_local, v_xy_abs_local, v_opacity_local},
+                v_conics,
+                v_means2d,
+                v_means2d_abs,
+                v_colors,
+                v_opacities
+            );
         }
     }
 }
