@@ -85,9 +85,23 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
     const uint32_t tile_y = tile_linear / grid_width;
     const int32_t tile_id = tile_y * grid_width + tile_x;
 
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t thread_x = tid & TILE_MASK;   // X & 0xF(15) == X % 16
-    const uint32_t thread_y = tid >> TILE_SHIFT; // X >> 4 == X / 16
+    const uint32_t tid = threadIdx.x;
+    uint32_t thread_x, thread_y;
+    if constexpr(CTA_SIZE == 256u && TILE_SIZE == 16u)
+    {
+        // 4x8-warp spatial tiling: warp = tid>>5, lane = tid&31;
+        // warp covers 4 rows x 8 columns (see gaussian_tile_warp_mask).
+        const uint32_t warp = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        thread_x            = (warp & 1u) * 8u + (lane & 7u);
+        thread_y            = (warp >> 1u) * 4u + (lane >> 3u);
+    }
+    else
+    {
+        thread_x = tid & TILE_MASK;
+        thread_y = tid >> TILE_SHIFT;
+    }
+    const uint32_t warp_id = tid >> 5;
 
     isect_offsets += image_id * grid_height * grid_width;
     render_colors += image_id * image_height * image_width * CDIM;
@@ -168,9 +182,10 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
     const int64_t num_batches = (range_end - range_start + BATCH_SIZE - 1) / BATCH_SIZE;
 
     extern __shared__ int s[];
-    int32_t *id_batch      = (int32_t *)s;                                            // [BATCH_SIZE]
-    vec3 *xy_opacity_batch = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
-    vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    int32_t *id_batch         = (int32_t *)s;                                            // [BATCH_SIZE]
+    vec3 *xy_opacity_batch    = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
+    vec3 *conic_batch         = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    uint32_t *warp_mask_batch = reinterpret_cast<uint32_t *>(&conic_batch[BATCH_SIZE]);  // [BATCH_SIZE]
 
     // current visibility left to render
     // transmittance is gonna be used in the backward pass which requires a high
@@ -205,7 +220,9 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
             const vec2 xy         = means2d[g];
             const float opac      = opacities[g];
             xy_opacity_batch[tid] = {xy.x, xy.y, opac};
-            conic_batch[tid]      = conics[g];
+            const vec3 conic      = conics[g];
+            conic_batch[tid]      = conic;
+            warp_mask_batch[tid]  = gaussian_tile_warp_mask<TILE_SIZE, CTA_SIZE>(conic, xy, opac, tile_x, tile_y);
         }
 
         // wait for other threads to collect the gaussians in batch. A CTA
@@ -224,6 +241,10 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_3dgs_fwd_kernel(
         const uint32_t batch_size = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
         for(uint32_t t = 0; (t < batch_size) && (done_mask != ALL_DONE); ++t)
         {
+            if((warp_mask_batch[t] & (1u << warp_id)) == 0u)
+            {
+                continue;
+            }
             const vec3 conic   = conic_batch[t];
             const vec3 xy_opac = xy_opacity_batch[t];
             const float opac   = xy_opac.z;
@@ -345,7 +366,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
         auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
         {
             const dim3 threads       = dim3{CTA_SIZE, 1, 1};
-            const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+            const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(uint32_t));
 
             if(cudaFuncSetAttribute(
                    rasterize_to_pixels_3dgs_fwd_kernel<CDIM, TILE_SIZE, CTA_SIZE>,
@@ -463,7 +484,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernels(
         auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
         {
             const dim3 threads       = dim3{CTA_SIZE, 1, 1};
-            const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+            const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(uint32_t));
 
             const float *bg_ptr   = backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr;
             const bool *masks_ptr = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;

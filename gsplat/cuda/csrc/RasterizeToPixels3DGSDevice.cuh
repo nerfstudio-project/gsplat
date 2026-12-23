@@ -41,6 +41,20 @@ struct GaussianWeight
     bool valid;  // sigma >= 0 and alpha >= ALPHA_THRESHOLD
 };
 
+// Conservative margin (in sigma units) around the exact log-domain boundary.
+// Samples inside the margin take the original __expf path.
+constexpr float ALPHA_THRESHOLD_SIGMA_MARGIN = 1e-4f;
+static_assert(MAX_ALPHA > ALPHA_THRESHOLD, "MAX_ALPHA must exceed ALPHA_THRESHOLD");
+
+// For finite sigma >= 0, alpha = min(MAX_ALPHA, opac * exp(-sigma)) is at least
+// ALPHA_THRESHOLD iff sigma <= log(opac / ALPHA_THRESHOLD) (MAX_ALPHA is above
+// the threshold, so the clamp does not move the validity boundary). Non-finite
+// opacities produce a NaN/inf cutoff and fall through to the original path.
+__device__ __forceinline__ float alpha_threshold_sigma_cutoff(const float opac)
+{
+    return logf(opac / ALPHA_THRESHOLD);
+}
+
 __device__ __forceinline__ GaussianWeight
     eval_gaussian_weight(const vec3 &conic, const float dx, const float dy, const float opac)
 {
@@ -52,6 +66,179 @@ __device__ __forceinline__ GaussianWeight
     out.alpha = alpha;
     out.valid = !(sigma < 0.f || alpha < ALPHA_THRESHOLD);
     return out;
+}
+
+__device__ __forceinline__ float quadratic_min_fixed_x(
+    const float a, const float b, const float c, const float x, const float y0, const float y1
+)
+{
+    const float ystar = fminf(fmaxf(-b * x / c, y0), y1);
+    return a * x * x + 2.f * b * x * ystar + c * ystar * ystar;
+}
+
+__device__ __forceinline__ float quadratic_min_fixed_y(
+    const float a, const float b, const float c, const float y, const float x0, const float x1
+)
+{
+    const float xstar = fminf(fmaxf(-b * y / a, x0), x1);
+    return a * xstar * xstar + 2.f * b * xstar * y + c * y * y;
+}
+
+__device__ __forceinline__ float min_quadratic_over_rect(
+    const float a, const float b, const float c, const float x0, const float x1, const float y0, const float y1
+)
+{
+    if(x0 <= 0.f && x1 >= 0.f && y0 <= 0.f && y1 >= 0.f)
+    {
+        return 0.f;
+    }
+    // Positive definite a,c -> convex; the minimum is on an edge (or the
+    // origin when it is inside the rectangle, handled above).
+    float best = quadratic_min_fixed_x(a, b, c, x0, y0, y1);
+    best       = fminf(best, quadratic_min_fixed_x(a, b, c, x1, y0, y1));
+    best       = fminf(best, quadratic_min_fixed_y(a, b, c, y0, x0, x1));
+    best       = fminf(best, quadratic_min_fixed_y(a, b, c, y1, x0, x1));
+    return best;
+}
+
+// Conservative per-warp null-class mask for one Gaussian within one tile.
+//
+// A pixel sample contradicts the existing alpha predicate when sigma >= 0
+// and opac * exp(-sigma) < ALPHA_THRESHOLD, i.e. when its conic quadratic
+// q = 2*sigma exceeds t = 2*(log(opac/ALPHA_THRESHOLD) + margin). The mask
+// tests whether the minimum of q over each warp's pixel-center rectangle is
+// at most t; if not, the entire warp can skip the Gaussian (including its
+// shared-memory loads and __expf). Positive-definite conics make q convex, so
+// the minimum over a rectangle is found on an edge (or at the origin).
+// Non-finite/degenerate inputs conservatively mark every warp active. An
+// entire tile outside the cut can only be reached through the 4x4/16x16
+// kernel's warp mapping; the exact per-warp tile rectangles are defined by
+// the same mapping used in the kernels.
+template<uint32_t TILE_SIZE, uint32_t CTA_SIZE>
+__device__ __forceinline__ uint32_t gaussian_tile_warp_mask(
+    const vec3 &conic, const vec2 &mean, const float opac, const uint32_t tile_col, const uint32_t tile_row
+)
+{
+    constexpr uint32_t WARPS = (CTA_SIZE + 31u) / 32u;
+    constexpr uint32_t ALL   = (WARPS >= 32u) ? 0xFFFFFFFFu : ((1u << WARPS) - 1u);
+    if(!isfinite(opac)
+       || !isfinite(mean.x)
+       || !isfinite(mean.y)
+       || !isfinite(conic.x)
+       || !isfinite(conic.y)
+       || !isfinite(conic.z))
+    {
+        return ALL;
+    }
+    if(opac < ALPHA_THRESHOLD)
+    {
+        return 0u;
+    }
+    const float a   = conic.x;
+    const float b   = conic.y;
+    const float c   = conic.z;
+    const float det = a * c - b * b;
+    if(!(a > 0.f) || !(c > 0.f) || !(det > 0.f))
+    {
+        return ALL;
+    }
+    const float cutoff = alpha_threshold_sigma_cutoff(opac);
+    if(!isfinite(cutoff))
+    {
+        return ALL; // huge opacity (all active) or pathological fallback
+    }
+    const float sigma_limit = cutoff + ALPHA_THRESHOLD_SIGMA_MARGIN;
+    if(sigma_limit < 0.f)
+    {
+        return 0u;
+    }
+    const float x_ext2 = 2.f * sigma_limit * c / det;
+    const float y_ext2 = 2.f * sigma_limit * a / det;
+    if(!(x_ext2 >= 0.f) || !(y_ext2 >= 0.f))
+    {
+        return ALL;
+    }
+    const float x_ext = sqrtf(x_ext2);
+    const float y_ext = sqrtf(y_ext2);
+    if(!isfinite(x_ext) || !isfinite(y_ext))
+    {
+        return ALL;
+    }
+
+    if constexpr(CTA_SIZE == 256u && TILE_SIZE == 16u)
+    {
+        // 4 warp rows x 2 warp columns; each warp owns a 4x8 pixel block.
+        // thread mapping: warp = tid>>5; lane = tid&31;
+        //   wx = (warp & 1)*8 + (lane & 7), wy = (warp >> 1)*4 + (lane >> 3)
+        const float base_x  = static_cast<float>(tile_col * TILE_SIZE);
+        const float base_y  = static_cast<float>(tile_row * TILE_SIZE);
+        const float x_lo    = mean.x - x_ext;
+        const float x_hi    = mean.x + x_ext;
+        const float y_lo    = mean.y - y_ext;
+        const float y_hi    = mean.y + y_ext;
+        const float t_limit = 2.f * sigma_limit;
+        // Small guard for the min-over-rect evaluation; prefer keeping a warp.
+        const float t_guard = t_limit * 1.00001f + 1e-5f;
+        uint32_t mask       = 0u;
+#pragma unroll
+        for(uint32_t w = 0; w < 8u; ++w)
+        {
+            const float wx0 = base_x + static_cast<float>((w & 1u) * 8u) + 0.5f;
+            const float wy0 = base_y + static_cast<float>((w >> 1u) * 4u) + 0.5f;
+            const float wx1 = wx0 + 7.f;
+            const float wy1 = wy0 + 3.f;
+            if(wx1 < x_lo || wx0 > x_hi || wy1 < y_lo || wy0 > y_hi)
+            {
+                continue;
+            }
+            const float q_min
+                = min_quadratic_over_rect(a, b, c, wx0 - mean.x, wx1 - mean.x, wy0 - mean.y, wy1 - mean.y);
+            if(q_min <= t_guard)
+            {
+                mask |= (1u << w);
+            }
+        }
+        return mask;
+    }
+    else if constexpr(CTA_SIZE == 64u && TILE_SIZE == 16u)
+    {
+        // 2 warp rows x 1 warp column; each warp owns an 8x16 pixel block and
+        // the kernel maps warp 0 to tile rows 0..7, warp 1 to rows 8..15.
+        const float base_x  = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
+        const float base_y  = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
+        const float t_limit = 2.f * sigma_limit;
+        const float t_guard = t_limit * 1.00001f + 1e-5f;
+        uint32_t mask       = 0u;
+#pragma unroll
+        for(uint32_t w = 0; w < 2u; ++w)
+        {
+            const float wx0 = base_x;
+            const float wx1 = base_x + 15.f;
+            const float wy0 = base_y + static_cast<float>(w * 8u);
+            const float wy1 = wy0 + 7.f;
+            const float q_min
+                = min_quadratic_over_rect(a, b, c, wx0 - mean.x, wx1 - mean.x, wy0 - mean.y, wy1 - mean.y);
+            if(q_min <= t_guard)
+            {
+                mask |= (1u << w);
+            }
+        }
+        return mask;
+    }
+    else if constexpr(CTA_SIZE == 16u && TILE_SIZE == 4u)
+    {
+        const float base_x = static_cast<float>(tile_col * TILE_SIZE) + 0.5f;
+        const float base_y = static_cast<float>(tile_row * TILE_SIZE) + 0.5f;
+        const float wx1    = base_x + static_cast<float>(TILE_SIZE - 1);
+        const float wy1    = base_y + static_cast<float>(TILE_SIZE - 1);
+        const bool overlap
+            = !(wx1 < mean.x - x_ext || base_x > mean.x + x_ext || wy1 < mean.y - y_ext || base_y > mean.y + y_ext);
+        return overlap ? ALL : 0u;
+    }
+    else
+    {
+        return ALL;
+    }
 }
 
 // Forward: blend one gaussian into one pixel's running color/transmittance.
