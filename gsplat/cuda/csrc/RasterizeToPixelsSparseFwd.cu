@@ -43,7 +43,7 @@ using SupportedChannels = dispatch::IntParam<GSPLAT_NUM_CHANNELS>;
 // gaussian range comes from the compacted 1-D tile_offsets, and outputs are
 // written packed in original-pixel order at slots looked up through the
 // per-tile bitmask and pixel_map.
-template<uint32_t CDIM, uint32_t TILE_SIZE, uint32_t CTA_SIZE>
+template<uint32_t CDIM, uint32_t TILE_SIZE, uint32_t CTA_SIZE, bool USE_WARP_MASK>
 __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_sparse_fwd_kernel(
     const vec2 *__restrict__ means2d,      // [I, N, 2] or [nnz, 2]
     const vec3 *__restrict__ conics,       // [I, N, 3] or [nnz, 3]
@@ -87,9 +87,21 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_sparse_fwd_kerne
     uint32_t image_id, tile_x, tile_y;
     sparse_decode_tile(global_tile, n_tiles, tile_width, image_id, tile_x, tile_y);
 
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t thread_x = tid & TILE_MASK;
-    const uint32_t thread_y = tid >> TILE_SHIFT;
+    const uint32_t tid = threadIdx.x;
+    uint32_t thread_x, thread_y;
+    if constexpr(USE_WARP_MASK && CTA_SIZE == 256u && TILE_SIZE == 16u)
+    {
+        const uint32_t warp = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        thread_x            = (warp & 1u) * 8u + (lane & 7u);
+        thread_y            = (warp >> 1u) * 4u + (lane >> 3u);
+    }
+    else
+    {
+        thread_x = tid & TILE_MASK;
+        thread_y = tid >> TILE_SHIFT;
+    }
+    const uint32_t warp_id = tid >> 5;
 
     if(backgrounds != nullptr)
     {
@@ -158,9 +170,14 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_sparse_fwd_kerne
     const int64_t num_batches = (range_end - range_start + BATCH_SIZE - 1) / BATCH_SIZE;
 
     extern __shared__ int s[];
-    int32_t *id_batch      = (int32_t *)s;                                            // [BATCH_SIZE]
-    vec3 *xy_opacity_batch = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
-    vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    int32_t *id_batch         = (int32_t *)s;                                            // [BATCH_SIZE]
+    vec3 *xy_opacity_batch    = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
+    vec3 *conic_batch         = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    uint32_t *warp_mask_batch = nullptr;
+    if constexpr(USE_WARP_MASK)
+    {
+        warp_mask_batch = reinterpret_cast<uint32_t *>(&conic_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    }
 
     float T[PIXELS_PER_THREAD];
 #    pragma unroll
@@ -185,7 +202,12 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_sparse_fwd_kerne
             const vec2 xy         = means2d[g];
             const float opac      = opacities[g];
             xy_opacity_batch[tid] = {xy.x, xy.y, opac};
-            conic_batch[tid]      = conics[g];
+            const vec3 conic      = conics[g];
+            conic_batch[tid]      = conic;
+            if constexpr(USE_WARP_MASK)
+            {
+                warp_mask_batch[tid] = gaussian_tile_warp_mask<TILE_SIZE, CTA_SIZE>(conic, xy, opac, tile_x, tile_y);
+            }
         }
 
         if constexpr(CTA_SIZE <= 32)
@@ -201,6 +223,13 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_to_pixels_sparse_fwd_kerne
         const uint32_t batch_size = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
         for(uint32_t t = 0; (t < batch_size) && (done_mask != ALL_DONE); ++t)
         {
+            if constexpr(USE_WARP_MASK)
+            {
+                if((warp_mask_batch[t] & (1u << warp_id)) == 0u)
+                {
+                    continue;
+                }
+            }
             const vec3 conic   = conic_batch[t];
             const vec3 xy_opac = xy_opacity_batch[t];
             const int32_t g    = id_batch[t];
@@ -290,7 +319,11 @@ void launch_rasterize_to_pixels_sparse_fwd_kernel(
     {
         return; // no active tiles -> nothing to render
     }
-    const uint32_t words = tile_pixel_mask.size(1);
+    const uint32_t words        = tile_pixel_mask.size(1);
+    // At very low active-pixel counts most warps have no work; skip the
+    // per-Gaussian warp-mask computation rather than pay for it.
+    const int64_t active_pixels = pixel_map.size(0);
+    const bool use_warp_mask    = AT > 0 && active_pixels >= 8 * static_cast<int64_t>(AT);
 
     const dim3 grid = {AT, 1, 1};
 
@@ -307,13 +340,14 @@ void launch_rasterize_to_pixels_sparse_fwd_kernel(
     {
         constexpr uint32_t CDIM = ChannelsT::value;
 
-        auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
+        auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE, bool USE_WARP_MASK>()
         {
-            const dim3 threads       = dim3{CTA_SIZE, 1, 1};
-            const int64_t shmem_size = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+            const dim3 threads = dim3{CTA_SIZE, 1, 1};
+            const int64_t shmem_size
+                = CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + (USE_WARP_MASK ? sizeof(uint32_t) : 0));
 
             if(cudaFuncSetAttribute(
-                   rasterize_to_pixels_sparse_fwd_kernel<CDIM, TILE_SIZE, CTA_SIZE>,
+                   rasterize_to_pixels_sparse_fwd_kernel<CDIM, TILE_SIZE, CTA_SIZE, USE_WARP_MASK>,
                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                    shmem_size
                )
@@ -329,7 +363,7 @@ void launch_rasterize_to_pixels_sparse_fwd_kernel(
             const float *bg_ptr   = backgrounds.has_value() ? backgrounds.value().const_data_ptr<float>() : nullptr;
             const bool *masks_ptr = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;
 
-            rasterize_to_pixels_sparse_fwd_kernel<CDIM, TILE_SIZE, CTA_SIZE>
+            rasterize_to_pixels_sparse_fwd_kernel<CDIM, TILE_SIZE, CTA_SIZE, USE_WARP_MASK>
                 <<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
                     reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
                     reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
@@ -363,11 +397,25 @@ void launch_rasterize_to_pixels_sparse_fwd_kernel(
         // backward's thread mapping.
         if(tile_size == 16)
         {
-            launch_variant.template operator()<16, 256>();
+            if(use_warp_mask)
+            {
+                launch_variant.template operator()<16, 256, true>();
+            }
+            else
+            {
+                launch_variant.template operator()<16, 256, false>();
+            }
         }
         else if(tile_size == 4)
         {
-            launch_variant.template operator()<4, 16>();
+            if(use_warp_mask)
+            {
+                launch_variant.template operator()<4, 16, true>();
+            }
+            else
+            {
+                launch_variant.template operator()<4, 16, false>();
+            }
         }
         else
         {
