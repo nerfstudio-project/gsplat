@@ -143,6 +143,8 @@ class TailorStrategy(DefaultStrategy):
                 remove(params, optimizers, state, ~keep, scene=scene)
             self.teacher_count = len(keep)
             self.retained_count = len(params["means"])
+            if params["means"].is_cuda:
+                torch.cuda.empty_cache()
             return
 
         event = self._events.get(step)
@@ -160,3 +162,5 @@ class TailorStrategy(DefaultStrategy):
                 )
         if event.decay:
             decay_opacity(params, optimizers)
+        if params["means"].is_cuda:
+            torch.cuda.empty_cache()
