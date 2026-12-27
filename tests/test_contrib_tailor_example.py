@@ -20,7 +20,9 @@ def example(monkeypatch):
 
 
 def test_incompatible_training_options_fail_before_data_loading(example):
-    cfg = SimpleNamespace(strategy=MCMCStrategy(), ckpt=None, backend="cuda")
+    cfg = SimpleNamespace(
+        strategy=MCMCStrategy(), ckpt=None, backend="cuda", tailor_cap=None
+    )
     with pytest.raises(ValueError, match="default --tailor"):
         example.validate_tailor(cfg, world_size=1)
     cfg.strategy = DefaultStrategy()
@@ -34,6 +36,13 @@ def test_incompatible_training_options_fail_before_data_loading(example):
     cfg.max_steps = 30_000
     cfg.eval_steps = [7_000, 30_000]
     with pytest.raises(ValueError, match="--compression png"):
+        example.validate_tailor(cfg, world_size=1)
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_invalid_tailor_cap(example, cap):
+    cfg = SimpleNamespace(strategy=DefaultStrategy(), tailor_cap=cap)
+    with pytest.raises(ValueError, match="--tailor-cap"):
         example.validate_tailor(cfg, world_size=1)
 
 
@@ -59,7 +68,7 @@ def trainset():
 
 
 def test_tailor_split_threshold(example, trainset):
-    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=30_000)
+    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=30_000, tailor_cap=None)
     assert example.Tailor(cfg, trainset).strategy.grow_scale3d == 0.001
     assert cfg.strategy.grow_scale3d == 0.01
 
@@ -67,10 +76,25 @@ def test_tailor_split_threshold(example, trainset):
     assert example.Tailor(cfg, trainset).strategy.grow_scale3d == 0.003
 
 
+def test_tailor_cap_only_limits_growth(example, trainset):
+    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=300, tailor_cap=None)
+    automatic = example.Tailor(cfg, trainset)
+    estimate = automatic.strategy.exploration_cap
+
+    cfg.tailor_cap = estimate + 1
+    assert example.Tailor(cfg, trainset).strategy.exploration_cap == estimate
+
+    cfg.tailor_cap = estimate // 2
+    limited = example.Tailor(cfg, trainset)
+    assert limited.strategy.exploration_cap == cfg.tailor_cap
+    assert limited.weights == automatic.weights
+
+
 def test_score_training_views_with_live_splats(example, trainset, monkeypatch, capsys):
     parser = trainset.parser
     cfg = SimpleNamespace(
         strategy=DefaultStrategy(refine_start_iter=1, refine_every=3, reset_every=7),
+        tailor_cap=None,
         max_steps=12,
         near_plane=0.1,
         far_plane=42.0,

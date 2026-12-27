@@ -22,6 +22,12 @@ Tailor schedules growth and opacity decay from `--max-steps` and the number
 of training views. Checkpoints go in `results/tailor/ckpts/`. Add `--save-ply`
 for a PLY export.
 
+To limit growth, add `--tailor-cap 1000000` when starting either trainer.
+Tailor uses the smaller of this value and its estimate. Growth starts from
+all SfM points and can briefly exceed the cap before pruning. To compare
+models at similar sizes, set MCMC's `--strategy.cap-max` to Tailor's
+`retained` count and check both final counts.
+
 ## Reuse a teacher
 
 To try several model sizes, train with `--save-teacher` instead.

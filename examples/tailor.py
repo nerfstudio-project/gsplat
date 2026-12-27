@@ -23,6 +23,8 @@ def validate_tailor(cfg: Config, world_size: int) -> None:
     """Check the supported training and rendering settings before loading data."""
     if not isinstance(cfg.strategy, DefaultStrategy):
         raise ValueError("Use 'default --tailor'. Tailor cannot run with MCMC.")
+    if cfg.tailor_cap is not None and cfg.tailor_cap <= 0:
+        raise ValueError("--tailor-cap must be positive.")
     if cfg.ckpt is not None:
         raise ValueError("Omit --tailor when evaluating a checkpoint with --ckpt.")
     if world_size != 1 or cfg.backend != "cuda":
@@ -110,15 +112,20 @@ class Tailor:
         if cfg.strategy.grow_scale3d == DefaultStrategy.grow_scale3d:
             # Let Tailor use its own split threshold.
             del settings["grow_scale3d"]
+        cap = coverage.exploration_cap
+        details = ""
+        if cfg.tailor_cap is not None:
+            details = f" (estimated {cap}, requested {cfg.tailor_cap})"
+            cap = min(cap, cfg.tailor_cap)
         self.strategy = TailorStrategy(
             **settings,
             initial_count=len(parser.points),
-            exploration_cap=coverage.exploration_cap,
+            exploration_cap=cap,
             max_steps=cfg.max_steps,
             steps_per_epoch=len(trainset.indices),
             lambda_scale=getattr(cfg, "lambda_scale", 1.0),
         )
-        print(f"[Tailor] Exploration cap {coverage.exploration_cap} Gaussians")
+        print(f"[Tailor] Exploration cap {cap} Gaussians{details}")
 
     @torch.no_grad()
     def restore_splats(self, splats: torch.nn.ParameterDict) -> None:

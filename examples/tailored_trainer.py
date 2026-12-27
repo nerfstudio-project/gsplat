@@ -43,6 +43,11 @@ def prepare_config(cfg: TailoredConfig) -> TailoredConfig:
 
     if cfg.ckpt is not None or cfg.save_teacher:
         raise ValueError("Use --resume without --ckpt or --save-teacher.")
+    if cfg.tailor_cap is not None:
+        raise ValueError(
+            "--resume skips growth. Omit --tailor-cap and use --lambda-scale "
+            "to adjust selection."
+        )
     path = Path(cfg.resume)
     if (Path(cfg.result_dir) / "ckpts").resolve() == path.resolve().parent:
         raise ValueError("Choose a new --result-dir for the teacher branch.")

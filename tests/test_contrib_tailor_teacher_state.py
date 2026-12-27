@@ -90,6 +90,7 @@ def test_prefetch_does_not_advance_consumed_cursor():
 @dataclass
 class _Config:
     strategy: DefaultStrategy
+    tailor_cap: int = 10
     max_steps: int = 4
     sh_degree: int = 1
     sh_degree_interval: int = 2
@@ -161,6 +162,7 @@ def test_teacher_preserves_rows_before_selection(run):
     path = run.ckpt_dir / "teacher.pt"
     assert list(run.ckpt_dir.glob("*.pt")) == [path]
     teacher = read_teacher(path, trainset=run.trainset, cfg=run.cfg)
+    assert teacher["config"]["strategy"]["exploration_cap"] == run.cfg.tailor_cap
     assert teacher["completed"] == teacher["schedulers"][0]["last_epoch"] == 3
     assert teacher["sh_degree"] == 1
     assert teacher["scores"].tolist() == [0, 5e-5, 0, 2e-5]

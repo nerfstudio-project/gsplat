@@ -185,6 +185,8 @@ class Config:
     )
     # Use Tailor to budget growth and select Gaussians for refinement.
     tailor: bool = False
+    # Limit Tailor's estimated growth budget to this many Gaussians.
+    tailor_cap: Optional[int] = None
     # Use packed mode for rasterization, this leads to less memory usage but slightly slower.
     packed: bool = False
     # Use sparse gradients for optimization. (experimental)
@@ -1537,6 +1539,8 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
         from tailor import validate_tailor
 
         validate_tailor(cfg, world_size)
+    elif cfg.tailor_cap is not None:
+        raise ValueError("Use --tailor-cap with --tailor.")
 
     # Import post-processing modules based on configuration
     # These imports must be here (not in __main__) for distributed workers
