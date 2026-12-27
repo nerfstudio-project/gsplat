@@ -9,7 +9,7 @@ prunes low-scoring Gaussians and refines the rest.
 ## Train a scene
 
 Build the CUDA extension from this checkout. Use a static COLMAP scene with
-fixed pinhole cameras and one full image per step. Run from `examples/` with
+fixed pinhole cameras and full images. Run from `examples/` with
 one visible CUDA GPU and set `SCENE` to the directory containing `images/`
 and `sparse/0/`.
 
@@ -18,9 +18,10 @@ python simple_trainer.py default --tailor --data-dir "$SCENE" --data-factor 1 \
     --result-dir results/tailor
 ```
 
-Tailor schedules growth and opacity decay from `--max-steps` and the number
-of training views. Checkpoints go in `results/tailor/ckpts/`. Add `--save-ply`
-for a PLY export.
+If all views share one COLMAP camera ID, add `--batch-size 4` to train on
+four views per update. The trainer's Adam settings allow up to 10 views.
+`--max-steps` counts optimizer updates, including a shorter last batch.
+Checkpoints go in `results/tailor/ckpts/`. Add `--save-ply` for a PLY export.
 
 To limit growth, add `--tailor-cap 1000000` when starting either trainer.
 Tailor uses the smaller of this value and its estimate. Growth starts from
@@ -40,8 +41,8 @@ python tailored_trainer.py --data-dir "$SCENE" --data-factor 1 \
 `teacher.pt` stores the model before pruning, its scores and the optimizer
 state, so it can be much larger than a regular checkpoint.
 
-Use the same scene and a new result directory. `--resume` reuses the scores
-and runs only pruning and final refinement.
+Use the same scene and a new result directory. `--resume` uses the teacher's
+batch size and scores. Only pruning and final refinement run again.
 
 ```bash
 python tailored_trainer.py --data-dir "$SCENE" --result-dir results/small \

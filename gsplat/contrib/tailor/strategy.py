@@ -57,7 +57,7 @@ def selection_mask(scores: torch.Tensor, lambda_scale: float = 1.0) -> torch.Ten
 class TailorStrategy(DefaultStrategy):
     """Grow from per-pixel opacity gradients, then select and refine a fixed set.
 
-    Set steps_per_epoch to the number of training views. Growth uses Tailor's
+    Set steps_per_epoch to the number of training batches. Growth uses Tailor's
     epoch schedule, independent of DefaultStrategy's refinement intervals.
     """
 

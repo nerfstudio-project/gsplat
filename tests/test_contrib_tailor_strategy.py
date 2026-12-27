@@ -6,7 +6,11 @@ import pytest
 import torch
 
 from gsplat import rasterization
-from gsplat.contrib.tailor.growth import _sample_parents, growth_schedule
+from gsplat.contrib.tailor.growth import (
+    _sample_parents,
+    growth_schedule,
+    track_statistics,
+)
 from gsplat.contrib.tailor.strategy import TailorStrategy
 from gsplat.scene import GaussianScene
 
@@ -204,6 +208,54 @@ def test_opacity_statistics_match_per_pixel_backward(tile_size):
     torch.testing.assert_close(squared, expected.square().sum(0), atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(opacity.grad, total, atol=1e-5, rtol=1e-4)
     assert torch.all(sensitivity > 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("tile_size", [4, 16])
+def test_batched_statistics_match_single_views(tile_size):
+    means = torch.tensor([[0.0, 0, 2], [0.1, 0, 2.5]], device="cuda")
+    sh = torch.linspace(-0.4, 0.6, 24, device="cuda").reshape(2, 4, 3)
+    params = dict(means=means, sh0=sh[:, :1], shN=sh[:, 1:])
+    cameras = torch.eye(4, device="cuda").repeat(3, 1, 1)
+    cameras[1, 0, 3] = 0.3
+    cameras[2, 1, 3] = -0.2
+    masks = torch.ones(3, 5, 7, device="cuda", dtype=torch.bool)
+    masks[1, :, :3] = False
+    masks[2, 2:] = False
+    K = means.new_tensor([[8, 0, 3.5], [0, 8, 2.5], [0, 0, 1]])
+
+    def collect(batch_size):
+        state = {"stats": None}
+        for i in range(0, len(cameras), batch_size):
+            views = cameras[i : i + batch_size]
+            mask = masks[i : i + batch_size]
+            opacity = means.new_tensor([0.5, 0.7], requires_grad=True)
+            rgb, _, info = rasterization(
+                means=means,
+                quats=means.new_tensor([[1.0, 0, 0, 0]]).repeat(2, 1),
+                scales=torch.full_like(means, 0.3),
+                opacities=opacity,
+                colors=sh,
+                viewmats=torch.linalg.inv(views),
+                Ks=K.repeat(len(views), 1, 1),
+                width=7,
+                height=5,
+                sh_degree=1,
+                packed=False,
+                tile_size=tile_size,
+            )
+            loss = (rgb.square() * mask[..., None]).sum() / len(views)
+            expected = torch.autograd.grad(loss, opacity, retain_graph=True)[0]
+            info.update(rgb=rgb, camtoworlds=views, sh_degree=1, masks=mask)
+            track_statistics(params, state, info)
+            loss.backward()
+            torch.testing.assert_close(opacity.grad, expected)
+        return state["stats"]
+
+    expected = collect(1)
+    assert expected.shape == (2, 4)
+    torch.testing.assert_close(collect(2), expected)
+    torch.testing.assert_close(collect(3), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

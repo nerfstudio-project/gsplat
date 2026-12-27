@@ -24,17 +24,32 @@ namespace
         const vec3 *grad;
         const bool *mask;
         vec4 *stats;
+        int64_t n_gaussians;
 
+        int32_t first_gaussian;
         float T[P];
         vec3 front[P];
 
-        __device__ void init_image(uint32_t, uint32_t, uint32_t) { }
+        __device__ void init_image(uint32_t image, uint32_t width, uint32_t height)
+        {
+            first_gaussian        = image * n_gaussians;
+            colors               += first_gaussian;
+            opacities            += first_gaussian;
+            const int64_t offset  = static_cast<int64_t>(image) * width * height;
+            render               += offset;
+            grad                 += offset;
+            if(mask)
+            {
+                mask += offset;
+            }
+        }
 
         __device__ void init_shared(void *) { }
 
         __device__ int32_t local_id(int32_t g) const
         {
-            return g;
+            // Dense IDs include the image index. All views share one stats row per Gaussian.
+            return g - first_gaussian;
         }
 
         __device__ float transmittance(uint32_t p) const
@@ -97,7 +112,8 @@ namespace
     {
         DEVICE_GUARD(means2d);
         TORCH_CHECK(tile_size == 4 || tile_size == 16, "Expected tile size 4 or 16");
-        TORCH_CHECK(render.dim() == 4 && render.size(0) == 1 && render.size(3) == 3, "Expected one RGB image");
+        TORCH_CHECK(render.dim() == 4 && render.size(0) > 0 && render.size(3) == 3, "Expected a batch of RGB images");
+        const auto images = render.size(0);
         const auto h = render.size(1), w = render.size(2), n = means2d.size(1);
         TORCH_CHECK(w > 0 && h > 0, "Expected a nonempty image");
 
@@ -107,17 +123,17 @@ namespace
             TORCH_CHECK(t.device() == means2d.device() && t.scalar_type() == dtype, "Unexpected device or dtype");
             TORCH_CHECK(t.sizes() == shape, "Expected ", shape, ", got ", t.sizes());
         };
-        check(means2d, {1, n, 2}, at::kFloat);
-        check(conics, {1, n, 3}, at::kFloat);
-        check(opacities, {1, n}, at::kFloat);
-        check(offsets, {1, (h + tile_size - 1) / tile_size, (w + tile_size - 1) / tile_size}, at::kLong);
+        check(means2d, {images, n, 2}, at::kFloat);
+        check(conics, {images, n, 3}, at::kFloat);
+        check(opacities, {images, n}, at::kFloat);
+        check(offsets, {images, (h + tile_size - 1) / tile_size, (w + tile_size - 1) / tile_size}, at::kLong);
         check(ids, {ids.numel()}, at::kInt);
-        check(colors, {n, 3}, at::kFloat);
-        check(render, {1, h, w, 3}, at::kFloat);
+        check(colors, {images, n, 3}, at::kFloat);
+        check(render, {images, h, w, 3}, at::kFloat);
         check(grad, render.sizes(), at::kFloat);
         if(mask)
         {
-            check(*mask, {1, h, w}, at::kBool);
+            check(*mask, {images, h, w}, at::kBool);
         }
 
         auto stats = at::zeros({n, 4}, means2d.options());
@@ -125,7 +141,7 @@ namespace
             means2d,
             conics,
             opacities,
-            1,
+            images,
             w,
             h,
             tile_size,
@@ -139,7 +155,8 @@ namespace
                     reinterpret_cast<const vec3 *>(render.const_data_ptr<float>()),
                     reinterpret_cast<const vec3 *>(grad.const_data_ptr<float>()),
                     mask ? mask->const_data_ptr<bool>() : nullptr,
-                    reinterpret_cast<vec4 *>(stats.data_ptr<float>())
+                    reinterpret_cast<vec4 *>(stats.data_ptr<float>()),
+                    n
                 };
             }
         );

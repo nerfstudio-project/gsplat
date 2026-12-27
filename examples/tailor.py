@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING
@@ -44,8 +45,10 @@ def validate_tailor(cfg: Config, world_size: int) -> None:
         raise ValueError(
             "Increase --sh-degree-interval or --steps-scaler to keep the interval positive."
         )
-    if cfg.batch_size != 1 or cfg.patch_size is not None:
-        raise ValueError("Use --batch-size 1 and omit --patch-size for full images.")
+    if cfg.batch_size < 1 or cfg.patch_size is not None:
+        raise ValueError(
+            "Use a positive --batch-size and omit --patch-size for full images."
+        )
     if cfg.camera_model != "pinhole" or cfg.pose_opt or cfg.pose_noise:
         raise ValueError(
             "Use fixed pinhole cameras without --pose-opt or --pose-noise."
@@ -122,7 +125,7 @@ class Tailor:
             initial_count=len(parser.points),
             exploration_cap=cap,
             max_steps=cfg.max_steps,
-            steps_per_epoch=len(trainset.indices),
+            steps_per_epoch=math.ceil(len(trainset.indices) / cfg.batch_size),
             lambda_scale=getattr(cfg, "lambda_scale", 1.0),
         )
         print(f"[Tailor] Exploration cap {cap} Gaussians{details}")

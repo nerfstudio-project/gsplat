@@ -87,9 +87,23 @@ def test_prefetch_does_not_advance_consumed_cursor():
         assert list(resumed) == epoch2
 
 
+def test_resume_with_a_short_last_batch():
+    data = list(range(5))
+    sampler = TrainingSampler(data)
+    batches = iter(DataLoader(data, sampler=sampler, batch_size=2))
+    next(batches)
+    saved = sampler.state_dict(1, batch_size=2)
+    assert saved["consumed"] == 2
+    resumed = DataLoader(data, sampler=TrainingSampler(data, saved), batch_size=2)
+    assert [b.tolist() for b in resumed] == [b.tolist() for b in batches]
+    assert sampler.state_dict(3, batch_size=2)["consumed"] == 5
+    assert sampler.state_dict(4, batch_size=2)["consumed"] == 2
+
+
 @dataclass
 class _Config:
     strategy: DefaultStrategy
+    batch_size: int = 1
     tailor_cap: int = 10
     max_steps: int = 4
     sh_degree: int = 1
@@ -250,6 +264,23 @@ def test_teacher_validates_adam_steps_since_decay(run):
         read_teacher(path)
     # Older teachers used a continuous optimizer clock.
     del state["config"]["strategy"]["steps_per_epoch"]
+    save_teacher(path, state)
+    read_teacher(path)
+
+
+def test_teacher_validates_batched_epoch_and_cursor(run):
+    path = run.ckpt_dir / "teacher.pt"
+    state = read_teacher(path)
+    # Three updates over three images consume batches of two, one, then two.
+    state["config"]["batch_size"] = 2
+    save_teacher(path, state)
+    with pytest.raises(ValueError, match="steps per training epoch"):
+        read_teacher(path)
+    state["config"]["strategy"]["steps_per_epoch"] = 2
+    save_teacher(path, state)
+    with pytest.raises(ValueError, match="sampler state"):
+        read_teacher(path)
+    state["sampler"]["consumed"] = 2
     save_teacher(path, state)
     read_teacher(path)
 

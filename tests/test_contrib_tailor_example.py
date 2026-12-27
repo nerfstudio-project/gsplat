@@ -68,7 +68,9 @@ def trainset():
 
 
 def test_tailor_split_threshold(example, trainset):
-    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=30_000, tailor_cap=None)
+    cfg = SimpleNamespace(
+        strategy=DefaultStrategy(), max_steps=30_000, tailor_cap=None, batch_size=1
+    )
     assert example.Tailor(cfg, trainset).strategy.grow_scale3d == 0.001
     assert cfg.strategy.grow_scale3d == 0.01
 
@@ -77,7 +79,9 @@ def test_tailor_split_threshold(example, trainset):
 
 
 def test_tailor_cap_only_limits_growth(example, trainset):
-    cfg = SimpleNamespace(strategy=DefaultStrategy(), max_steps=300, tailor_cap=None)
+    cfg = SimpleNamespace(
+        strategy=DefaultStrategy(), max_steps=300, tailor_cap=None, batch_size=1
+    )
     automatic = example.Tailor(cfg, trainset)
     estimate = automatic.strategy.exploration_cap
 
@@ -90,11 +94,15 @@ def test_tailor_cap_only_limits_growth(example, trainset):
     assert limited.weights == automatic.weights
 
 
-def test_score_training_views_with_live_splats(example, trainset, monkeypatch, capsys):
+@pytest.mark.parametrize("batch_size, steps_per_epoch", [(1, 2), (2, 1), (3, 1)])
+def test_score_training_views_with_live_splats(
+    example, trainset, monkeypatch, capsys, batch_size, steps_per_epoch
+):
     parser = trainset.parser
     cfg = SimpleNamespace(
         strategy=DefaultStrategy(refine_start_iter=1, refine_every=3, reset_every=7),
         tailor_cap=None,
+        batch_size=batch_size,
         max_steps=12,
         near_plane=0.1,
         far_plane=42.0,
@@ -103,7 +111,7 @@ def test_score_training_views_with_live_splats(example, trainset, monkeypatch, c
     strategy = tailor.strategy
     assert isinstance(strategy, TailorStrategy)
     assert strategy.selection_step == 8
-    assert strategy.steps_per_epoch == 2
+    assert strategy.steps_per_epoch == steps_per_epoch
     assert strategy.initial_count == 2
     assert "[Tailor] Exploration cap" in capsys.readouterr().out
 

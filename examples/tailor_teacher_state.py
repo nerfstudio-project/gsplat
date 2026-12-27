@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
@@ -46,17 +47,20 @@ class TrainingSampler(RandomSampler):
         yield from self.permutation
 
     @staticmethod
-    def consumed(completed: int, size: int) -> int:
-        # One full image per update. Workers may already have requested the
-        # entire epoch, but the next epoch starts only after StopIteration.
-        return (completed - 1) % size + 1 if completed else 0
+    def consumed(completed: int, size: int, batch_size: int) -> int:
+        # At the end of an epoch the saved permutation is exhausted, even
+        # when the last batch is short. The next shuffle happens on resume.
+        if not completed:
+            return 0
+        batches = (completed - 1) % math.ceil(size / batch_size) + 1
+        return min(batches * batch_size, size)
 
-    def state_dict(self, completed: int) -> dict:
+    def state_dict(self, completed: int, batch_size: int = 1) -> dict:
         # With shuffle=True the default CPU generator seeds each new epoch.
         generator = self.generator or torch.default_generator
         return {
             "permutation": self.permutation,
-            "consumed": self.consumed(completed, len(self)),
+            "consumed": self.consumed(completed, len(self), batch_size),
             "generator": generator.get_state(),
         }
 
@@ -166,7 +170,7 @@ class TeacherWriter:
             "schedulers": [scheduler.state_dict() for scheduler in schedulers],
             "peak_count": strategy.peak_count,
             "scores": scores,
-            "sampler": self.sampler.state_dict(completed),
+            "sampler": self.sampler.state_dict(completed, runner.cfg.batch_size),
             "rng": _rng_state(runner.splats["means"].device),
         }
         _validate_training_state(state)
@@ -194,13 +198,18 @@ def _validate_training_state(state: dict) -> None:
     if state["splats"]["shN"].shape[1] != (cfg["sh_degree"] + 1) ** 2 - 1:
         raise ValueError("Inconsistent stored SH degree")
 
+    size = len(state["data"]["train_names"])
+    if not size or not state["data"]["sha256"]:
+        raise ValueError("Missing training data identity")
+    batch_size = cfg["batch_size"]
+    if batch_size < 1:
+        raise ValueError("Invalid training batch size")
+
     # Teachers saved before epoch-based growth never restarted Adam.
     strategy = cfg["strategy"]
     adam_steps = completed
     if "steps_per_epoch" in strategy:
-        if not strategy["steps_per_epoch"] or strategy["steps_per_epoch"] != len(
-            state["data"]["train_names"]
-        ):
+        if strategy["steps_per_epoch"] != math.ceil(size / batch_size):
             raise ValueError("Inconsistent number of steps per training epoch")
         events = growth_schedule(
             cfg["max_steps"],
@@ -226,12 +235,9 @@ def _validate_training_state(state: dict) -> None:
                 raise ValueError(f"Misaligned Adam moments for {name}")
 
     sampler = state["sampler"]
-    size = len(state["data"]["train_names"])
-    if not size or not state["data"]["sha256"]:
-        raise ValueError("Missing training data identity")
     if sorted(sampler["permutation"]) != list(range(size)):
         raise ValueError("Invalid training permutation")
-    cursor = TrainingSampler.consumed(completed, size)
+    cursor = TrainingSampler.consumed(completed, size, batch_size)
     if sampler["consumed"] != cursor or not torch.is_tensor(sampler["generator"]):
         raise ValueError("Invalid training sampler state")
     rng = state["rng"]

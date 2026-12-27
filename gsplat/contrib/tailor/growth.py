@@ -70,7 +70,7 @@ def track_statistics(params, state: dict[str, Any], info: dict[str, Any]) -> Non
         info["opacities"].detach().contiguous(),
         info["isect_offsets"].long().contiguous(),
         info["flatten_ids"].contiguous(),
-        (sh[0] + 0.5).clamp_min_(0),
+        sh.add_(0.5).clamp_min_(0),
         info["rgb"].detach().contiguous(),
     )
     mask = info.get("masks")
@@ -83,6 +83,12 @@ def track_statistics(params, state: dict[str, Any], info: dict[str, Any]) -> Non
         stats = torch.ops.gsplat.rasterize_opacity_stats(
             *inputs, grad.contiguous(), mask, tile_size
         )
+        # The loss averages over views. Undo that factor in the first and
+        # second moments so a short last batch has the same per-view weight.
+        batch_size = grad.shape[0]
+        if batch_size > 1:
+            stats[:, 1].mul_(batch_size)
+            stats[:, 2].mul_(batch_size**2)
         if state["stats"] is None:
             state["stats"] = stats
         else:
