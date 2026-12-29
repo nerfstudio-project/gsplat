@@ -637,6 +637,7 @@ __forceinline__ __device__ scalar_t quat_angular_dist_acos_eps()
 }
 
 static constexpr double kManifoldQuatEpsD     = 1e-12;
+static constexpr double kManifoldMinNormSq    = kManifoldQuatEpsD * kManifoldQuatEpsD;
 static constexpr double kManifoldSmallAngleSq = 1e-6; // theta^2 small-angle threshold
 
 // Double-precision Hamilton product (internal to manifold_interp). xyzw components in/out.
@@ -705,6 +706,14 @@ static __device__ void so3_log_fwd_d(double qx, double qy, double qz, double qw,
 {
     double dx = qx, dy = qy, dz = qz, dw = qw;
     double norm_sq = dx * dx + dy * dy + dz * dz + dw * dw;
+    if(norm_sq <= kManifoldMinNormSq)
+    {
+        // A degenerate relative quaternion gives an identity rotation step.
+        *ox = 0.0;
+        *oy = 0.0;
+        *oz = 0.0;
+        return;
+    }
     if(fabs(norm_sq - 1.0) > kManifoldQuatEpsD)
     {
         double inv_n  = 1.0 / sqrt(norm_sq);
@@ -759,9 +768,14 @@ static __device__ void so3_log_bwd_d(
 
     double dx = zx, dy = zy, dz = zz, dw = zw;
     double norm_sq = dx * dx + dy * dy + dz * dz + dw * dw;
-    bool did_norm  = fabs(norm_sq - 1.0) > kManifoldQuatEpsD;
-    double inv_r   = 1.0;
-    double r       = sqrt(norm_sq);
+    if(norm_sq <= kManifoldMinNormSq)
+    {
+        // The constant zero rotation vector has zero input gradient.
+        return;
+    }
+    bool did_norm = fabs(norm_sq - 1.0) > kManifoldQuatEpsD;
+    double inv_r  = 1.0;
+    double r      = sqrt(norm_sq);
     if(did_norm)
     {
         inv_r  = 1.0 / r;
