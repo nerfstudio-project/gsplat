@@ -20,6 +20,8 @@ Trigger compiling (for debugging):
 VERBOSE=1 DEBUG=1 TORCH_CUDA_ARCH_LIST="8.9" python -c "from gsplat.cuda._backend import _C"
 """
 
+import os
+
 from gsplat._lazy_backend import cuda_toolkit_available
 from .build import build_and_load_gsplat
 from rich.console import Console
@@ -30,6 +32,9 @@ try:
     # Try to import the compiled module (via setup.py or pre-built .so)
     from gsplat import csrc as _C
 except ImportError:
+    # Native wheel tests must surface missing binaries and loader errors.
+    if os.environ.get("GSPLAT_DISABLE_JIT") == "1":
+        raise
     # if that fails, try with JIT compilation
     if cuda_toolkit_available():
         _C = build_and_load_gsplat()

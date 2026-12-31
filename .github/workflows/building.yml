@@ -107,8 +107,17 @@ jobs:
           BUILD_NO_CUDA=1 pip install .
         shell: bash
 
+      # Pin headers only for native wheels. Source and PyPI builds keep the
+      # user's toolkit when the extension is compiled locally.
+      - name: Set up CCCL for the CUDA wheel
+        if: ${{ matrix.cuda-version != 'cpu' }}
+        id: cccl
+        uses: ./.github/actions/setup-cccl
+
       - name: Build wheel
         env:
+          # Prepend before the toolkit include directories supplied by PyTorch.
+          NVCC_PREPEND_FLAGS: ${{ steps.cccl.outputs.flags }}
           # Step-level env so Windows Python sees CUDA_HOME (bash export does not propagate to python.exe)
           CUDA_HOME: ${{ runner.os == 'Windows' && (matrix.cuda-version == 'cu130' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0' || matrix.cuda-version == 'cu129' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9' || matrix.cuda-version == 'cu128' && 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8' || 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6') || '' }}
         run: |
@@ -123,14 +132,27 @@ jobs:
         shell: bash
 
       - name: Test wheel
+        env:
+          GSPLAT_DISABLE_JIT: ${{ matrix.cuda-version != 'cpu' && '1' || '0' }}
         run: |
           cd dist
           ls -lah
           pip install *.whl
-          python -c "import gsplat; print('gsplat:', gsplat.__version__)"
+          # Isolate the installed wheel from the checkout and PYTHONPATH.
+          python -I - <<'PY'
+          import os
+          import gsplat
+
+          print("gsplat:", gsplat.__version__, gsplat.__file__)
+          if os.environ["GSPLAT_DISABLE_JIT"] == "1":
+              from gsplat import csrc
+
+              print("Native module:", csrc.__file__)
+              if not (gsplat.has_3dgs() and gsplat.has_3dgut()):
+                  raise SystemExit("Both renderers are required in a CUDA wheel")
+          PY
           pip install "$(ls *.whl)[lidar]"
-          python -c "import gsplat; print('gsplat:', gsplat.__version__); from scipy.spatial import cKDTree; print('scipy OK')"
-          cd ..
+          python -I -c "import gsplat; from scipy.spatial import cKDTree; print('scipy OK')"
         shell: bash
 
       - uses: actions/upload-artifact@v4
