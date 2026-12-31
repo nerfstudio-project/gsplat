@@ -298,3 +298,61 @@ def test_backward_accepts_reduction_gradients():
     for tensor in (means2d, conics, colors, opacities):
         assert tensor.grad is not None
         assert torch.isfinite(tensor.grad).all()
+
+
+@pytest.mark.parametrize("tile_size", [4, 16])
+@pytest.mark.parametrize("use_backgrounds", [False, True])
+def test_backward_zero_upstream_grad_culling(tile_size, use_backgrounds):
+    """Verify sparse backward zero-gradient culling and block_bin_final truncation."""
+    C, N, channels = 2, 256, 3
+    W, H = 53, 41
+    scene = _make_scene(C, N, W, H, channels, seed=71, requires_grad=True)
+    means2d, conics, colors, opacities, _radii, _depths = scene
+    inputs = (means2d, conics, colors, opacities)
+
+    backgrounds = None
+    if use_backgrounds:
+        gen0 = torch.Generator(device=device).manual_seed(72)
+        backgrounds = torch.rand(
+            C, channels, device=device, generator=gen0, requires_grad=True
+        )
+    grad_inputs = inputs + ((backgrounds,) if use_backgrounds else ())
+
+    pixels, image_ids = _subset_pixels(C, W, H, 0.5, seed=73)
+
+    def run_sparse(v_c, v_a):
+        oc, oa = _sparse(
+            scene, pixels, image_ids, W, H, tile_size, backgrounds=backgrounds
+        )
+        return torch.autograd.grad((oc, oa), grad_inputs, (v_c, v_a))
+
+    P = pixels.shape[0]
+    zero_c = torch.zeros((P, channels), device=device)
+    zero_a = torch.zeros((P, 1), device=device)
+
+    # 1. All-zero upstream gradients -> exact zero gradients everywhere.
+    g_zero = run_sparse(zero_c, zero_a)
+    for g in g_zero:
+        assert torch.equal(g, torch.zeros_like(g))
+
+    # 2. Alpha-only non-zero gradient must NOT be culled.
+    gen = torch.Generator(device=device).manual_seed(74)
+    v_a_only = torch.randn((P, 1), device=device, generator=gen)
+    g_alpha = run_sparse(zero_c, v_a_only)
+    assert g_alpha[3].abs().sum().item() > 0.0  # opacities
+
+    # 3. Complementary pixel masks: grad(mask) + grad(~mask) == grad(all).
+    v_c = torch.randn((P, channels), device=device, generator=gen)
+    v_a = torch.randn((P, 1), device=device, generator=gen)
+    mask = ((pixels[:, 0] < H // 2) & (pixels[:, 1] < W // 2)).unsqueeze(-1)
+    g_full = run_sparse(v_c, v_a)
+    g_in = run_sparse(v_c * mask, v_a * mask)
+    g_out = run_sparse(v_c * (~mask), v_a * (~mask))
+    for gf, gi, go in zip(g_full, g_in, g_out):
+        torch.testing.assert_close(gi + go, gf, rtol=1e-3, atol=1e-3)
+
+    # 4. Single-pixel NaN in an otherwise all-zero batch must propagate NaN.
+    nan_c = torch.zeros((P, channels), device=device)
+    nan_c[P // 2, 1] = float("nan")
+    g_nan = run_sparse(nan_c, zero_a)
+    assert torch.isnan(g_nan[2]).any(), "single-pixel NaN was dropped"

@@ -124,7 +124,10 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
         = (image_id == I - 1) && (tile_id == tile_width * tile_height - 1) ? n_isects : tile_offsets[tile_id + 1];
     const uint32_t block_size       = block.size();
     const int64_t num_intersections = range_end - range_start;
-    const int64_t num_batches       = (num_intersections + block_size - 1) / block_size;
+    if(num_intersections <= 0)
+    {
+        return;
+    }
 
     extern __shared__ int s[];
     int32_t *id_batch      = (int32_t *)s;                                            // [block_size]
@@ -132,38 +135,62 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[block_size]); // [block_size]
     float *rgbs_batch      = (float *)&conic_batch[block_size];                       // [block_size * CDIM]
 
-    // this is the T AFTER the last gaussian in this pixel
-    float T_final           = 1.0f - render_alphas[pix_id];
-    float T                 = T_final;
-    // the contribution from gaussians behind the current one
-    float buffer[CDIM]      = {0.f};
-    // index of last gaussian to contribute to this pixel
-    const int32_t bin_final = inside ? last_ids[pix_id] : 0;
-
     // df/d_out for this pixel
     float v_render_c[CDIM];
-#    pragma unroll
-    for(uint32_t k = 0; k < CDIM; ++k)
+    float v_render_a = 0.0f;
+    bool active      = false;
+    if(inside)
     {
-        v_render_c[k] = v_render_colors[pix_id * CDIM + k];
+        v_render_a = v_render_alphas[pix_id];
+        active     = (v_render_a != 0.0f);
+#    pragma unroll
+        for(uint32_t k = 0; k < CDIM; ++k)
+        {
+            const float vc = v_render_colors[pix_id * CDIM + k];
+            v_render_c[k]  = vc;
+            active         = active || (vc != 0.0f);
+        }
     }
-    const float v_render_a = v_render_alphas[pix_id];
 
-    // collect and process batches of gaussians
-    // each thread loads one gaussian at a time before rasterizing
+    // Index of last Gaussian to contribute to this pixel; inactive (OOB or
+    // zero-gradient) pixels use -1 so all-inactive warps and tiles skip work.
+    const int32_t bin_final        = active ? last_ids[pix_id] : -1;
     const uint32_t tr              = block.thread_rank();
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
     const int32_t warp_bin_final   = cg::reduce(warp, bin_final, cg::greater<int>());
+
+    // Block-wide max of active bin_final (reusing id_batch as scratch to avoid
+    // adding static shared memory):
+    //  1. Early-exit the entire tile when every pixel has zero upstream gradient.
+    //  2. Truncate trailing intersections above block_bin_final so batches
+    //     containing only occluded or masked-out Gaussians are never loaded.
+    const int32_t block_bin_final = blockMaxFromWarpMax(warp_bin_final, id_batch, block);
+    if(block_bin_final < 0)
+    {
+        return;
+    }
+
+    // this is the T AFTER the last gaussian in this pixel
+    float T_final      = active ? (1.0f - render_alphas[pix_id]) : 0.0f;
+    float T            = T_final;
+    // the contribution from gaussians behind the current one
+    float buffer[CDIM] = {0.f};
+
+    // collect and process batches of gaussians
+    // each thread loads one gaussian at a time before rasterizing
+    const int64_t effective_intersections = min(num_intersections, static_cast<int64_t>(block_bin_final) + 1);
+    const int64_t num_batches             = (effective_intersections + block_size - 1) / block_size;
     for(int64_t b = 0; b < num_batches; ++b)
     {
-        // resync all threads before writing next batch of shared mem
+        // resync all threads before writing next batch of shared mem (also
+        // synchronizes id_batch reads from blockMaxFromWarpMax on b == 0)
         block.sync();
 
         // each thread fetch 1 gaussian from back to front
         // 0 index will be furthest back in batch
         // index of gaussian to load
         // batch_end_offset is relative to this tile's first intersection.
-        const int64_t batch_end_offset = num_intersections - 1 - block_size * b;
+        const int64_t batch_end_offset = effective_intersections - 1 - block_size * b;
         const int64_t remaining        = batch_end_offset + 1;
         const uint32_t batch_size      = static_cast<uint32_t>(remaining < block_size ? remaining : block_size);
         const int64_t idx              = range_start + batch_end_offset - tr;
@@ -189,7 +216,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
         const uint32_t first_t  = first_t64 < batch_size ? static_cast<uint32_t>(first_t64) : batch_size;
         for(uint32_t t = first_t; t < batch_size; ++t)
         {
-            bool valid = inside;
+            bool valid = active;
             if(batch_end_offset - t > bin_final)
             {
                 valid = 0;

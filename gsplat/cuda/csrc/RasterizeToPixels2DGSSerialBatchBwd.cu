@@ -165,8 +165,10 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
         = (image_id == I - 1) && (tile_id == tile_width * tile_height - 1) ? n_isects : tile_offsets[tile_id + 1];
     const uint32_t block_size       = block.size();
     const int64_t num_intersections = range_end - range_start;
-    // number of batches needed to process all gaussians in this tile
-    const int64_t num_batches       = (num_intersections + block_size - 1) / block_size;
+    if(num_intersections <= 0)
+    {
+        return;
+    }
 
     /**
      * ==============================
@@ -188,8 +190,72 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
     float *rgbs_batch    = (float *)&w_Ms_batch[block_size]; // [block_size * CDIM]
     float *normals_batch = &rgbs_batch[block_size * CDIM];   // [block_size * 3]
 
+    /**
+     * ==============================
+     * Fetching Data
+     * ==============================
+     */
+
+    // df/d_out for this pixel (within register). Track whether any upstream
+    // gradient is non-zero (using `!= 0.0f` so NaN is never dropped) so
+    // zero-gradient pixels and tiles skip work.
+    float v_render_c[CDIM];
+    float v_render_a = 0.0f;
+    float v_render_n[3];
+    float v_distort = 0.0f;
+    float v_median  = 0.0f;
+    bool active     = false;
+    if(inside)
+    {
+        // FETCH ALPHA GRADIENT
+        v_render_a = v_render_alphas[pix_id];
+        active     = (v_render_a != 0.0f);
+
+        // FETCH COLOR GRADIENT
+#    pragma unroll
+        for(uint32_t k = 0; k < CDIM; ++k)
+        {
+            const float vc = v_render_colors[pix_id * CDIM + k];
+            v_render_c[k]  = vc;
+            active         = active || (vc != 0.0f);
+        }
+
+        // FETCH NORMAL GRADIENT (NORMALIZATION FOR 2DGS)
+#    pragma unroll
+        for(uint32_t k = 0; k < 3; ++k)
+        {
+            const float vn = v_render_normals[pix_id * 3 + k];
+            v_render_n[k]  = vn;
+            active         = active || (vn != 0.0f);
+        }
+
+        if(v_render_distort != nullptr)
+        {
+            v_distort = v_render_distort[pix_id];
+            active    = active || (v_distort != 0.0f);
+        }
+
+        // median depth gradients
+        v_median = v_render_median[pix_id];
+        active   = active || (v_median != 0.0f);
+    }
+
+    // index of last gaussian to contribute to this pixel; inactive (OOB or
+    // zero-gradient) pixels use -1 so all-inactive warps and tiles skip work.
+    const int32_t bin_final        = active ? last_ids[pix_id] : -1;
+    const uint32_t tr              = block.thread_rank();
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+
+    // find the maximum final gaussian ids in the thread warp and across the block.
+    const int32_t warp_bin_final  = cg::reduce(warp, bin_final, cg::greater<int>());
+    const int32_t block_bin_final = blockMaxFromWarpMax(warp_bin_final, id_batch, block);
+    if(block_bin_final < 0)
+    {
+        return;
+    }
+
     // this is the T AFTER the last gaussian in this pixel
-    float T_final = 1.0f - render_alphas[pix_id];
+    float T_final = active ? (1.0f - render_alphas[pix_id]) : 0.0f;
     float T       = T_final;
 
     // the contribution from gaussians behind the current one
@@ -197,45 +263,17 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
     float buffer[CDIM]      = {0.f};
     float buffer_normals[3] = {0.f};
 
-    // index of last gaussian to contribute to this pixel
-    const int32_t bin_final = inside ? last_ids[pix_id] : 0;
-
     // index of gaussian that contributes to median depth
-    const int32_t median_idx = inside ? median_ids[pix_id] : 0;
-
-    /**
-     * ==============================
-     * Fetching Data
-     * ==============================
-     */
-
-    // df/d_out for this pixel (within register)
-    // FETCH COLOR GRADIENT
-    float v_render_c[CDIM];
-#    pragma unroll
-    for(uint32_t k = 0; k < CDIM; ++k)
-    {
-        v_render_c[k] = v_render_colors[pix_id * CDIM + k];
-    }
-
-    // FETCH ALPHA GRADIENT
-    const float v_render_a = v_render_alphas[pix_id];
-    float v_render_n[3];
-
-// FETCH NORMAL GRADIENT (NORMALIZATION FOR 2DGS)
-#    pragma unroll
-    for(uint32_t k = 0; k < 3; ++k)
-    {
-        v_render_n[k] = v_render_normals[pix_id * 3 + k];
-    }
+    const int32_t median_idx = active ? median_ids[pix_id] : -1;
 
     // PREPARE FOR DISTORTION (IF DISTORSION LOSS ENABLED)
-    float v_distort = 0.f;
-    float accum_d, accum_w;
-    float accum_d_buffer, accum_w_buffer, distort_buffer;
-    if(v_render_distort != nullptr)
+    float accum_d        = 0.f;
+    float accum_w        = 0.f;
+    float accum_d_buffer = 0.f;
+    float accum_w_buffer = 0.f;
+    float distort_buffer = 0.f;
+    if(active && v_render_distort != nullptr)
     {
-        v_distort      = v_render_distort[pix_id];
         // last channel of render_colors is accumulated depth
         accum_d_buffer = render_colors[pix_id * CDIM + CDIM - 1];
         accum_d        = accum_d_buffer;
@@ -244,28 +282,20 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
         distort_buffer = 0.f;
     }
 
-    // median depth gradients
-    float v_median = v_render_median[pix_id];
-
-    // collect and process batches of gaussians
-    // each thread loads one gaussian at a time before rasterizing
-    const uint32_t tr              = block.thread_rank();
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-
-    // find the maximum final gaussian ids in the thread warp.
-    // this gives the last gaussian id that have intersected with any pixels in
-    // the warp
-    const int32_t warp_bin_final = cg::reduce(warp, bin_final, cg::greater<int>());
-
     /**
      * =======================================================
      * Calculating Derivatives
      * =======================================================
      */
+    // Truncate trailing intersections above block_bin_final so batches
+    // containing only occluded or masked-out Gaussians are never loaded.
+    const int64_t effective_intersections = min(num_intersections, static_cast<int64_t>(block_bin_final) + 1);
+    const int64_t num_batches             = (effective_intersections + block_size - 1) / block_size;
     // loop over all batches of primitives
     for(int64_t b = 0; b < num_batches; ++b)
     {
-        // resync all threads before writing next batch of shared mem
+        // resync all threads before writing next batch of shared mem (also
+        // synchronizes id_batch reads from blockMaxFromWarpMax on b == 0)
         block.sync();
 
         // each thread fetch 1 gaussian from back to front
@@ -273,7 +303,7 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
         // index of gaussian to load
         // loop factors:
         // we start with loop end and interate backwards
-        const int64_t batch_end_offset = num_intersections - 1 - block_size * b;
+        const int64_t batch_end_offset = effective_intersections - 1 - block_size * b;
         const int64_t remaining        = batch_end_offset + 1;
         const uint32_t batch_size      = static_cast<uint32_t>(remaining < block_size ? remaining : block_size);
 
@@ -323,7 +353,7 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
         for(uint32_t t = first_t; t < batch_size; ++t)
         {
 
-            bool valid = inside;
+            bool valid = active;
             if(batch_end_offset - t > bin_final)
             {
                 valid = 0;

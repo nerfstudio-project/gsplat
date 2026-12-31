@@ -416,6 +416,33 @@ __global__ void rasterize_gradient_bwd_kernel(
     const bool inside    = pc.inside;
     const int32_t pix_id = pc.pix_id;
 
+    // Skip ray generation, fwd_batch_state loads, and Gaussian shared-memory
+    // loads for pixels/CTAs whose upstream gradients are identically zero
+    // (using `!= 0.0f` so NaN is never dropped). Keep only the 1-bit flag live
+    // across compute_world_ray so v_render_c does not extend register pressure.
+    bool has_upstream_grad = false;
+    if(inside)
+    {
+        has_upstream_grad = (v_render_alphas[pix_id] != 0.0f);
+#    pragma unroll
+        for(uint32_t k = 0; k < CDIM; ++k)
+        {
+            has_upstream_grad = has_upstream_grad || (v_render_colors[pix_id * CDIM + k] != 0.0f);
+        }
+        if constexpr(ReturnNormals)
+        {
+#    pragma unroll
+            for(uint32_t k = 0; k < 3; ++k)
+            {
+                has_upstream_grad = has_upstream_grad || (v_render_normals[pix_id * 3 + k] != 0.0f);
+            }
+        }
+    }
+    if(!__syncthreads_or(has_upstream_grad))
+    {
+        return;
+    }
+
     // Ray generation — shared with the fwd kernel via compute_world_ray
     // in RasterizeToPixelsFromWorld3DGS.cuh.
     auto rs_params = RollingShutterParameters(
@@ -426,7 +453,7 @@ __global__ void rasterize_gradient_bwd_kernel(
         j,
         i,
         pix_id,
-        inside,
+        has_upstream_grad,
         rs_params,
         rays,
         Ks,
@@ -443,23 +470,30 @@ __global__ void rasterize_gradient_bwd_kernel(
     );
     const vec3 ray_d            = ray.ray_dir;
     const vec3 ray_o            = ray.ray_org;
-    const bool pix_valid_raw    = inside && ray.valid_flag;
+    const bool pix_valid_raw    = has_upstream_grad && ray.valid_flag;
     const bool has_compose_stop = compose_c_stop != nullptr;
     const int32_t thread_rank   = static_cast<int32_t>(tr);
     assert(tile_linear <= (INT32_MAX - thread_rank) / pixels_per_tile);
     const int32_t compose_idx = tile_linear * pixels_per_tile + thread_rank;
-    const int32_t c_stop      = (has_compose_stop && inside) ? decode_compose_c_stop(compose_c_stop[compose_idx])
-                                                             : decode_compose_c_stop(COMPOSE_C_STOP_NONE);
+    const int32_t c_stop = (has_compose_stop && has_upstream_grad) ? decode_compose_c_stop(compose_c_stop[compose_idx])
+                                                                   : decode_compose_c_stop(COMPOSE_C_STOP_NONE);
     assert(
-        !has_compose_stop || !inside || ray.valid_flag || c_stop == decode_compose_c_stop(COMPOSE_C_STOP_INVALID_RAY)
+        !has_compose_stop
+        || !has_upstream_grad
+        || ray.valid_flag
+        || c_stop == decode_compose_c_stop(COMPOSE_C_STOP_INVALID_RAY)
     );
-    const bool sat_flag     = c_stop >= 0;
-    const bool pixel_valid  = pix_valid_raw && !(sat_flag && batch_id > c_stop);
-    const int32_t bin_final = pixel_valid ? last_ids[pix_id] : 0;
+    const int32_t batch_start_offset = static_cast<int32_t>(block_size) * batch_id;
+    const bool sat_flag              = c_stop >= 0;
+    const bool pixel_valid_pre       = pix_valid_raw && !(sat_flag && batch_id > c_stop);
+    const int32_t bin_final_raw      = pixel_valid_pre ? last_ids[pix_id] : -1;
+    const bool pixel_valid           = pixel_valid_pre && (bin_final_raw >= batch_start_offset);
+    const int32_t bin_final          = pixel_valid ? bin_final_raw : -1;
 
     // No lane in this CTA can contribute a gradient when every pixel is
-    // invalid, out of tile, or already past its c_stop batch. This sync also
-    // serves as the pre-cooperative-load CTA sync below.
+    // invalid, out of tile, zero-gradient, past its c_stop batch, or finished
+    // before this batch's starting offset. This sync also serves as the
+    // pre-cooperative-load CTA sync below.
     const bool any_pixel_valid = __syncthreads_or(pixel_valid);
     if(!any_pixel_valid)
     {
@@ -585,13 +619,12 @@ __global__ void rasterize_gradient_bwd_kernel(
 
     // ---- Batch walk: this CTA owns one front-aligned depth batch ----
     {
-        const int32_t batch_start_offset = static_cast<int32_t>(block_size) * batch_id;
-        const int64_t batch_start        = range_start + batch_start_offset;
-        const int64_t candidate_end      = batch_start + static_cast<int32_t>(block_size) - 1;
-        const int64_t batch_end          = candidate_end < range_end ? candidate_end : range_end - 1;
-        const int32_t batch_end_offset   = static_cast<int32_t>(batch_end - range_start);
-        const int32_t actual_batch_size  = batch_end_offset + 1 - batch_start_offset;
-        const int64_t idx                = batch_end - static_cast<int32_t>(tr);
+        const int64_t batch_start       = range_start + batch_start_offset;
+        const int64_t candidate_end     = batch_start + static_cast<int32_t>(block_size) - 1;
+        const int64_t batch_end         = candidate_end < range_end ? candidate_end : range_end - 1;
+        const int32_t batch_end_offset  = static_cast<int32_t>(batch_end - range_start);
+        const int32_t actual_batch_size = batch_end_offset + 1 - batch_start_offset;
+        const int64_t idx               = batch_end - static_cast<int32_t>(tr);
 
         // Threads with tr >= batch_size would otherwise alias into the
         // previous front-side batch for the partial deepest batch.
@@ -621,7 +654,10 @@ __global__ void rasterize_gradient_bwd_kernel(
 
         // process gaussians in the current batch for this pixel
         // 0 index is the furthest back gaussian in the batch
-        const int32_t first_t = max(0, batch_end_offset - warp_bin_final);
+        const int64_t first_t64
+            = batch_end_offset > warp_bin_final ? static_cast<int64_t>(batch_end_offset) - warp_bin_final : 0;
+        const uint32_t first_t = first_t64 < actual_batch_size ? static_cast<uint32_t>(first_t64)
+                                                               : static_cast<uint32_t>(actual_batch_size);
         for(uint32_t t = first_t; t < actual_batch_size; ++t)
         {
             bool valid = pixel_valid;
