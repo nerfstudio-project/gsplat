@@ -816,6 +816,30 @@ class TestQuaternionOperations(unittest.TestCase):
             matches_neg = (torch.abs(result_scalar + result_batched) < ATOL).all(dim=1)
             self.assertTrue((matches | matches_neg).all(), f"Mismatch at t={t_val}")
 
+    def test_manifold_interp_degenerate_relative_rotation(self):
+        """A zero or tiny relative quaternion gives a constant identity step."""
+        q1 = torch.tensor(
+            [[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        q2 = torch.tensor(
+            [[0.0, 0.0, 0.0, 0.0], [1e-14, 0.0, 0.0, 0.0]],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        t = torch.tensor([0.5, 0.75], device=device, dtype=q1.dtype, requires_grad=True)
+        result = quat.quat_manifold_interp(q1, q2, t)
+        torch.testing.assert_close(result, q1)
+
+        upstream = torch.randn_like(result)
+        dq1, dq2, dt = torch.autograd.grad(result, (q1, q2, t), upstream)
+        torch.testing.assert_close(dq1, upstream)
+        torch.testing.assert_close(dq2, torch.zeros_like(q2))
+        torch.testing.assert_close(dt, torch.zeros_like(t))
+
     def test_manifold_interp_autograd_gradcheck(self):
         """Backward for manifold interp matches numeric Jacobian (CUDA ext when loaded)."""
         if not torch.cuda.is_available():
