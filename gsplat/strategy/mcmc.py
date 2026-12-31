@@ -151,6 +151,8 @@ class MCMCStrategy(Strategy):
         Args:
             lr (float): Learning rate for "means" attribute of the GS.
         """
+        if params["means"].device.type == "xpu":
+            raise NotImplementedError("XPU does not support MCMC strategy")
         # move to the correct device
         state["binoms"] = state["binoms"].to(params["means"].device)
 
