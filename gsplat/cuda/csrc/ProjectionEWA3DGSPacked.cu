@@ -313,9 +313,9 @@ void launch_projection_ewa_3dgs_packed_fwd_kernel(
     at::optional<at::Tensor> compensations // [nnz] optional
 )
 {
-    uint32_t N = means.size(-2);          // number of gaussians
-    uint32_t C = viewmats.size(-3);       // number of cameras
-    uint32_t B = means.numel() / (N * 3); // number of batches
+    uint32_t N = means.size(-2);    // number of gaussians
+    uint32_t C = viewmats.size(-3); // number of cameras
+    uint32_t B = static_cast<uint32_t>(c10::multiply_integers(means.sizes().slice(0, means.dim() - 2)));
 
     uint32_t nrows          = B * C;
     uint32_t ncols          = N;

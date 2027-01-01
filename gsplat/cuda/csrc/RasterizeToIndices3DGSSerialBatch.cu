@@ -223,8 +223,8 @@ void launch_rasterize_to_indices_3dgs_kernel(
     at::optional<at::Tensor> pixel_ids     // [n_elems]
 )
 {
-    uint32_t N           = means2d.size(-2);          // number of gaussians
-    uint32_t I           = means2d.numel() / (2 * N); // number of images
+    uint32_t N           = means2d.size(-2); // number of gaussians
+    uint32_t I           = static_cast<uint32_t>(c10::multiply_integers(means2d.sizes().slice(0, means2d.dim() - 2)));
     uint32_t tile_height = tile_offsets.size(-2);
     uint32_t tile_width  = tile_offsets.size(-1);
     int64_t n_isects     = flatten_ids.size(0);

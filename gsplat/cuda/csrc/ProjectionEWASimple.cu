@@ -116,7 +116,7 @@ void launch_projection_ewa_simple_fwd_kernel(
 {
     uint32_t C = means.size(-3);
     uint32_t N = means.size(-2);
-    uint32_t B = means.numel() / (C * N * 3);
+    uint32_t B = static_cast<uint32_t>(c10::multiply_integers(means.sizes().slice(0, means.dim() - 3)));
 
     int64_t n_elements = B * C * N;
     dim3 threads(256);
@@ -250,7 +250,7 @@ void launch_projection_ewa_simple_bwd_kernel(
 {
     uint32_t C = means.size(-3);
     uint32_t N = means.size(-2);
-    uint32_t B = means.numel() / (C * N * 3);
+    uint32_t B = static_cast<uint32_t>(c10::multiply_integers(means.sizes().slice(0, means.dim() - 3)));
 
     int64_t n_elements = B * C * N;
     dim3 threads(256);

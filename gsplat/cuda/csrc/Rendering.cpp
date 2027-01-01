@@ -844,7 +844,7 @@ Rasterization3DGSResult rasterization_3dgs(
     const int64_t batch_ndim                   = means.dim() - 2;
     const int64_t N                            = means.size(-2);
     int64_t C                                  = viewmats.size(batch_ndim);
-    const int64_t B                            = means.numel() / (N * 3);
+    const int64_t B                            = c10::multiply_integers(means.sizes().slice(0, batch_ndim));
     const int64_t I                            = B * C;
     at::optional<at::Tensor> projection_covars = normalize_covars_for_3dgs(covars);
     at::optional<at::Tensor> raster_rays       = expand_rays_for_3dgs(rays, means, viewmats, image_height, image_width);
@@ -1754,7 +1754,7 @@ Rasterization2DGSResult rasterization_2dgs(
     const int64_t batch_ndim = means.dim() - 2;
     const int64_t N          = means.size(-2);
     const int64_t C          = viewmats.size(batch_ndim);
-    const int64_t B          = means.numel() / (N * 3);
+    const int64_t B          = c10::multiply_integers(means.sizes().slice(0, batch_ndim));
     const int64_t I          = B * C;
 
     // --- Project 2D Gaussians (ray-splat transforms) ----------------------
