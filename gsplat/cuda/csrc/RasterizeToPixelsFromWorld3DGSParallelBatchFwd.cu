@@ -1626,11 +1626,10 @@ void launch_rasterize_to_pixels_from_world_3dgs_parallel_batch_fwd_kernel(
             "fwd_batch_state has wrong shape"
         );
         TORCH_CHECK(
-            fwd_batch_state.numel() <= INT32_MAX,
-            "ParallelBatch fwd_batch_state exceeds signed 32-bit device "
-            "offset range (",
-            fwd_batch_state.numel(),
-            " elements)"
+            total_batches >= 0 && total_batches <= INT32_MAX,
+            "ParallelBatch total_batches exceeds signed 32-bit CSR slot range (",
+            total_batches,
+            " batches)"
         );
 
         TORCH_CHECK(
