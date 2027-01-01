@@ -102,6 +102,12 @@ __device__ __forceinline__ uint32_t WarpBitTranspose(uint32_t val)
     return val;
 }
 
+// Test the actual conversion (values just above 65504 can still round to a finite half).
+__device__ __forceinline__ bool center_overflowed(__half2 xy)
+{
+    return __hisinf(__low2half(xy)) || __hisinf(__high2half(xy));
+}
+
 // generate a 32-bit render-tile mask for a single gaussian against all 32 render-tiles.
 __device__ __forceinline__ uint32_t
     GetMacroTileVisibilityMask(const __half2 &xy_mt, const __half2 (&rast_conic)[2], float neg_l1_rcp_C, float t_rast)
@@ -356,6 +362,7 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
     const int32_t n_gauss          = gauss_end - gauss_start;
     const int32_t num_mini_batches = (n_gauss + MINI_BATCH_SIZE - 1) / MINI_BATCH_SIZE;
 
+    bool overflow = false;
     // fused load + visibility mask generation: each warp processes one mini-batch
     // per iteration. lane j loads gaussian j and computes overlap against all 32
     // render-tiles, then a warp bit-matrix transpose converts the per-gaussian
@@ -399,7 +406,11 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
             const float neg_l1_rcp_C = (C > 0.f) ? (-c_l1_f / C) : 0.f;
             const float t_rast       = min(MAX_EXTEND_CHOL_SQ, log2_opac + LOG2_INV_AT);
 
-            tile_mask = GetMacroTileVisibilityMask(xy_mt, rast_conic, neg_l1_rcp_C, t_rast);
+            // The macro-tile already intersects the footprint. If the center overflowed,
+            // conservatively keep its tiles and let the per-pixel test reject misses.
+            const bool wide  = center_overflowed(xy_mt);
+            overflow        |= wide;
+            tile_mask        = wide ? ~0u : GetMacroTileVisibilityMask(xy_mt, rast_conic, neg_l1_rcp_C, t_rast);
         }
 
         // warp bit-matrix transpose: per-gaussian tile masks -> per-tile gaussian masks
@@ -422,7 +433,8 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
         AssignAs<uint2>(smem_color[i], args.colors[g * 4]);
     }
 
-    __syncthreads(); // persistent smem + masks visible to all warps
+    // Reuse the existing barrier to keep the unrolled loop branch-free.
+    const bool batch_overflow = __syncthreads_or(overflow);
 
     // transition: warp 0 reads combined masks from smem, computes active_mask, writes output mask.
     // tile_buffer write positions are fixed (batch_cta_idx * MACRO_TILE_SIZE + t) so no offset
@@ -461,6 +473,51 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
     __syncthreads();
 
     // PHASE 2: per-tile rasterization
+
+    // Batches with an overflowing center use the existing tail loop, in the
+    // same depth order. Only those batches need to check individual centers.
+    auto rasterizeTail = [&](int32_t idx, const __half2 &offset_x, const __half2(&offset_y)[N_PAIRS], TileAccum &acc)
+    {
+        if(!batch_overflow || !center_overflowed(smem_xy_mt[idx]))
+        {
+            rasterizeGaussian(idx, offset_x, offset_y, acc);
+            return;
+        }
+
+        // Recompute geometry from the original projection. Narrow only the alpha
+        // passed to the usual half2 color/transmittance accumulation.
+        const int32_t g          = args.mt_gauss_ids_sorted[gauss_start + idx];
+        const float x            = args.means2d[2 * g] * INV_TILE_SIZE - mt_cx;
+        const float y            = args.means2d[2 * g + 1] * INV_TILE_SIZE - mt_cy;
+        const __half *conic      = args.conics + 4 * g;
+        const float l0           = __half2float(conic[0]) * CHOL_SCALE;
+        const float l1           = __half2float(conic[1]) * CHOL_SCALE;
+        const float l2           = __half2float(conic[2]) * CHOL_SCALE;
+        const float neg_log_opac = -__log2f(__half2float(conic[3]));
+        const float u0           = l0 * (x - __half2float(__low2half(offset_x)));
+        auto alpha               = [&](float py)
+        {
+            const float dy    = y - py;
+            const float u     = fmaf(l1, dy, u0);
+            const float v     = l2 * dy;
+            const float sigma = fmaf(v, v, fmaf(u, u, neg_log_opac));
+            return sigma < LOG2_INV_AT ? exp2f(-sigma) : 0.f;
+        };
+
+        __half2 col[2];
+        AssignAs<uint2>(col, smem_color[idx]);
+#pragma unroll
+        for(int32_t pp = 0; pp < N_PAIRS; ++pp)
+        {
+            const float2 py      = __half22float2(offset_y[pp]);
+            const __half2 weight = __floats2half2_rn(alpha(py.x), alpha(py.y));
+            const __half2 vis    = __hmul2(weight, acc[pp][3]);
+            acc[pp][0]           = __hfma2(__low2half2(col[0]), vis, acc[pp][0]);
+            acc[pp][1]           = __hfma2(__high2half2(col[0]), vis, acc[pp][1]);
+            acc[pp][2]           = __hfma2(__low2half2(col[1]), vis, acc[pp][2]);
+            acc[pp][3]           = __hsub2_sat(acc[pp][3], vis);
+        }
+    };
 
     // work-stealing: warps pull tiles from shared queue via atomics
     const int32_t n_active_tiles = smem_queue_size;
@@ -544,7 +601,7 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
             const int32_t base  = read_head & QUEUE_MASK;
             if constexpr(GAUSS_PER_WARP == 1)
             {
-                const int32_t n_unrolled = count & ~(UNROLL_FACTOR - 1);
+                const int32_t n_unrolled = batch_overflow ? 0 : (count & ~(UNROLL_FACTOR - 1));
 #pragma unroll 1
                 for(int32_t q = 0; q < n_unrolled; q += UNROLL_FACTOR)
                 {
@@ -563,7 +620,7 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
 #pragma unroll 1
                 for(int32_t q = n_unrolled; q < count; ++q)
                 {
-                    rasterizeGaussian(warp_queue[base + q], offset_x, offset_y, acc_rgbt);
+                    rasterizeTail(warp_queue[base + q], offset_x, offset_y, acc_rgbt);
                 }
             }
             else
@@ -586,9 +643,9 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
                 // GAUSS_PER_WARP=2 drain: half-A processes a contiguous prefix of the queue, half-B the
                 // suffix, so the compose below merges them in front-to-back order. Both halves
                 // run the same loop shape with their own (base, count) parameters.
-                const int32_t n_unroll_iters = count / (2 * UNROLL_FACTOR);
-                const int32_t n_unrolled     = n_unroll_iters * UNROLL_FACTOR;
-                const int32_t half_a_total   = (n_unroll_iters > 0) ? n_unrolled : ((count + 1) >> 1);
+                const int32_t prefix       = (count / (2 * UNROLL_FACTOR)) * UNROLL_FACTOR;
+                const int32_t half_a_total = prefix > 0 ? prefix : ((count + 1) >> 1);
+                const int32_t n_unrolled   = batch_overflow ? 0 : prefix;
 
                 const int32_t unrolled_base = is_half_a ? base : (base + half_a_total);
                 const int32_t tail_base     = unrolled_base + n_unrolled;
@@ -615,7 +672,7 @@ __global__ void __launch_bounds__(RASTERIZE_CTA_SIZE, RASTERIZE_MIN_BLOCKS) macr
                 {
                     // no QUEUE_MASK wrap needed: same invariant as the unrolled phase
                     // (base in {0, 32}, my_tail_base + q < QUEUE_CAPACITY).
-                    rasterizeGaussian(warp_queue[tail_base + q], offset_x, offset_y, acc_rgbt);
+                    rasterizeTail(warp_queue[tail_base + q], offset_x, offset_y, acc_rgbt);
                 }
 
                 // half-warp merge: exchange accumulator state with the shfl_xor(16) partner,
