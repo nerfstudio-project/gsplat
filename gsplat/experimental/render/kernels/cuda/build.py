@@ -89,6 +89,11 @@ def get_build_parameters():
                 ):
                     extra_include_paths.append(p)
 
+    # Same for toolkits without a targets/ directory (e.g. the CUDA 13 installer on
+    # Windows), where the CCCL headers live under include/cccl.
+    if CUDA_HOME and os.path.isdir(p := os.path.join(CUDA_HOME, "include", "cccl")):
+        extra_include_paths.append(p)
+
     # Source files ------------------------------------
     sources = [os.path.join(current_dir, "ext.cpp")]
     if os.path.isdir(gaussian_render_inference_dir):
