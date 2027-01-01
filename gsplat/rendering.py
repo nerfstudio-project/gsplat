@@ -437,8 +437,9 @@ def rasterization(
         rasterize_mode: The rasterization mode. Supported modes are "classic" and
             "antialiased". Default is "classic".
         channel_chunk: The number of channels to render in one go. Default is 32.
-            If the required rendering channels are larger than this value, the rendering
-            will be done looply in chunks.
+            With ``absgrad=True`` on the classic 3DGS path, all channels are
+            rendered together so signed contributions can cancel per pixel.
+            This can use more memory and requires a supported full channel count.
         distributed: Whether to use distributed rendering. Default is False. If True,
             The input Gaussians are expected to be a subset of scene in each rank, and
             the function will collaboratively render the images for all ranks.
