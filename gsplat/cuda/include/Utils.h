@@ -17,7 +17,10 @@
 
 #pragma once
 
+#include "PartitionUtils.h"
+
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/util/Exception.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -25,23 +28,5 @@
 
 namespace gsplat
 {
-inline std::tuple<size_t, size_t> aligned_chunk(size_t alignment, size_t size, c10::DeviceIndex device)
-{
-    size_t chunk_size
-        = alignment * ((size + alignment * c10::cuda::device_count() - 1) / (c10::cuda::device_count() * alignment));
-    auto chunk_offset = chunk_size * device;
-    if(chunk_offset + chunk_size > size)
-    {
-        chunk_offset = std::min(chunk_offset, size);
-        chunk_size   = std::min(chunk_size, size - chunk_offset);
-    }
-    return std::make_tuple(chunk_offset, chunk_size);
-}
-
-inline std::tuple<size_t, size_t> chunk(size_t size, c10::DeviceIndex device)
-{
-    return aligned_chunk(1u, size, device);
-}
-
 void merge_streams();
 } // namespace gsplat

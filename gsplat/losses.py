@@ -33,6 +33,7 @@ import warnings
 
 import torch
 import torch.nn.functional as F
+from jaxtyping import Float
 from torch import Tensor
 
 # When True, loss functions validate input domains (value ranges,
@@ -1181,3 +1182,143 @@ def bilateral_grid_drift_loss(
     if not grids:
         return torch.empty(0, device="cpu", dtype=torch.float32)
     return torch.cat([identity_distance(g, num_rows, num_cols).view(-1) for g in grids])
+
+
+def _wrapping_normal_loss(
+    rendered: Float[Tensor, "H W 3"],
+    target: Float[Tensor, "H W 3"],
+    mask: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Mean ``1 - normalize(rendered) · target`` on ``mask``, plus a NaN map."""
+
+    rendered = F.normalize(rendered, dim=-1, eps=1e-8)
+    per_pixel = 1.0 - (rendered * target).sum(dim=-1)
+    empty = torch.full_like(per_pixel, float("nan"))
+    if not bool(mask.any()):
+        return rendered.sum() * 0.0, empty
+    return per_pixel[mask].mean(), torch.where(mask, per_pixel, empty)
+
+
+def oriented_normal_loss(
+    rendered: Float[Tensor, "H W 3"],
+    target: Float[Tensor, "H W 3"],
+    alpha: Float[Tensor, "H W"],
+    min_alpha: float = 0.5,
+) -> tuple[Tensor, Tensor]:
+    """``L_N``: oriented-normal error where alpha is at least ``min_alpha``.
+
+    The blended normal is normalized here. ``target`` comes from
+    :func:`gsplat.utils.depth_to_normal` or from an RPC ray lift. The second
+    return is the per-pixel error, NaN where the pixel is not scored, for
+    flip-clone selection.
+    """
+
+    mask = (alpha >= min_alpha) & (target.norm(dim=-1) > 0)
+    return _wrapping_normal_loss(rendered, target, mask)
+
+
+def shortest_axis_normal_loss(
+    rendered: Float[Tensor, "H W 3"],
+    target: Float[Tensor, "H W 3"],
+    alpha: Float[Tensor, "H W"],
+    min_alpha: float = 0.5,
+) -> Tensor:
+    """``L_DN``: shortest-axis normal against the same surface target as ``L_N``."""
+
+    mask = (alpha >= min_alpha) & (target.norm(dim=-1) > 0)
+    loss, _error = _wrapping_normal_loss(rendered, target, mask)
+    return loss
+
+
+def depth_distortion_loss(
+    variance: Float[Tensor, "H W"],
+    alpha: Float[Tensor, "H W"],
+    min_alpha: float = 0.5,
+) -> Tensor:
+    """Mean depth variance on pixels whose alpha is at least ``min_alpha``."""
+
+    mask = alpha >= min_alpha
+    if not bool(mask.any()):
+        return variance.sum() * 0.0
+    return variance[mask].mean()
+
+
+def sun_direction_enu(azimuth_deg: float, elevation_deg: float) -> Float[Tensor, "3"]:
+    """Unit ENU direction toward the sun.
+
+    Azimuth is degrees clockwise from north. Elevation is degrees above the
+    horizon. This is the metadata convention used for the optional sun term.
+    """
+
+    azimuth = math.radians(float(azimuth_deg))
+    elevation = math.radians(float(elevation_deg))
+    horizontal = math.cos(elevation)
+    return torch.tensor(
+        [
+            math.sin(azimuth) * horizontal,
+            math.cos(azimuth) * horizontal,
+            math.sin(elevation),
+        ],
+        dtype=torch.float32,
+    )
+
+
+def sun_direction_from_timestamp(
+    lon_deg: float, lat_deg: float, unix_seconds: float
+) -> Float[Tensor, "3"]:
+    """Approximate sun direction in ENU from a caller-supplied UTC timestamp.
+
+    The library does not read a vendor filename. ``unix_seconds`` is the
+    timestamp the caller already parsed.
+    """
+
+    julian = float(unix_seconds) / 86400.0 + 2440587.5
+    day = julian - 2451545.0
+    mean_longitude = math.radians((280.460 + 0.9856474 * day) % 360.0)
+    mean_anomaly = math.radians((357.528 + 0.9856003 * day) % 360.0)
+    ecliptic = (
+        mean_longitude
+        + math.radians(1.915) * math.sin(mean_anomaly)
+        + math.radians(0.020) * math.sin(2.0 * mean_anomaly)
+    )
+    obliquity = math.radians(23.439 - 0.0000004 * day)
+    right_ascension = math.atan2(
+        math.cos(obliquity) * math.sin(ecliptic), math.cos(ecliptic)
+    )
+    declination = math.asin(math.sin(obliquity) * math.sin(ecliptic))
+    gmst = math.radians((280.46061837 + 360.98564736629 * day) % 360.0)
+    hour_angle = gmst + math.radians(float(lon_deg)) - right_ascension
+    latitude = math.radians(float(lat_deg))
+    elevation = math.asin(
+        math.sin(latitude) * math.sin(declination)
+        + math.cos(latitude) * math.cos(declination) * math.cos(hour_angle)
+    )
+    azimuth = math.atan2(
+        -math.sin(hour_angle),
+        math.tan(declination) * math.cos(latitude)
+        - math.sin(latitude) * math.cos(hour_angle),
+    )
+    # ``atan2`` here is measured from south toward east. Convert to clockwise from north.
+    azimuth_deg = (math.degrees(azimuth) + 180.0) % 360.0
+    return sun_direction_enu(azimuth_deg, math.degrees(elevation))
+
+
+def sun_shadow_factor(
+    camera_altitude: Float[Tensor, "*batch"],
+    sun_altitude: Float[Tensor, "*batch"],
+    falloff: float = 0.4,
+) -> Float[Tensor, "*batch"]:
+    """EOGS visibility ``exp(falloff * clip(camera_alt - sun_alt, max=0))``."""
+
+    return torch.exp(falloff * (camera_altitude - sun_altitude).clamp(max=0))
+
+
+def apply_in_shadow_color(
+    colors: Float[Tensor, "*batch 3"],
+    shadow: Float[Tensor, "*batch"],
+    in_shadow: Float[Tensor, "3"],
+) -> Float[Tensor, "*batch 3"]:
+    """Blend lit colour toward a per-view in-shadow colour as visibility drops."""
+
+    weight = shadow[..., None]
+    return weight * colors + (1.0 - weight) * in_shadow.to(colors) * colors

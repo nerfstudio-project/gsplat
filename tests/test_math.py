@@ -15,14 +15,14 @@
 
 """Tests for mathematical operations in gsplat.cuda._math module."""
 
-import math
 
-import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
 from gsplat._helper import assert_grad_reference_close
+from gsplat.rendering import shortest_axis_normals
+from gsplat.utils import normalized_quat_to_rotmat
 
 device = torch.device("cuda:0")
 
@@ -555,4 +555,161 @@ def test_safe_normalize():
         min_cosine=1.0 - 1e-15,
         max_signed_bias=0.0,
         msg="_safe_normalize zero-vector backward",
+    )
+
+
+# Shortest-axis normals
+
+
+def _shortest_axis_reference(quats, scales):
+    rotation = normalized_quat_to_rotmat(F.normalize(quats, dim=-1))
+    index = scales.argmin(dim=-1)[:, None, None].expand(-1, 3, 1)
+    return F.normalize(rotation.gather(2, index).squeeze(-1), dim=-1)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("count", [0, 1, 257])
+def test_shortest_axis_values_and_gradients(device, dtype, count):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    generator = torch.Generator().manual_seed(61)
+    # Slices retain nontrivial row and channel strides, including in backward.
+    quats_cpu = torch.randn(count, 8, generator=generator, dtype=dtype)
+    scales_cpu = torch.rand(count, 6, generator=generator, dtype=dtype)
+    weights_cpu = torch.randn(count, 6, generator=generator, dtype=dtype)
+    ref_quats = quats_cpu[:, ::2].detach().requires_grad_()
+    ref_scales = scales_cpu[:, ::2].detach().requires_grad_()
+    expected = _shortest_axis_reference(ref_quats, ref_scales)
+    expected_grad, expected_scale_grad = torch.autograd.grad(
+        expected, (ref_quats, ref_scales), weights_cpu[:, ::2], allow_unused=True
+    )
+    quats = quats_cpu.to(device)[:, ::2].detach().requires_grad_()
+    scales = scales_cpu.to(device)[:, ::2].detach().requires_grad_()
+    actual = shortest_axis_normals(quats, scales)
+    grad, scale_grad = torch.autograd.grad(
+        actual, (quats, scales), weights_cpu.to(device)[:, ::2], allow_unused=True
+    )
+    assert actual.shape == (count, 3) and actual.dtype == dtype
+    assert actual.is_contiguous()
+    assert scale_grad is expected_scale_grad is None
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-10
+    torch.testing.assert_close(actual.cpu(), expected, atol=tolerance, rtol=tolerance)
+    torch.testing.assert_close(
+        grad.cpu(), expected_grad, atol=tolerance, rtol=tolerance
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_shortest_axis_ties_and_nonfinite_scales(device, dtype):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    scales_cpu = torch.tensor(
+        [
+            [1, 2, 3],
+            [3, 1, 2],
+            [2, 3, 1],
+            [1, 1, 2],
+            [2, 1, 1],
+            [1, 1, 1],
+            [float("nan"), 1, 0],
+            [1, float("nan"), float("nan")],
+            [1, 0, float("nan")],
+            [float("inf"), float("inf"), float("inf")],
+            [1, -float("inf"), -float("inf")],
+        ],
+        dtype=dtype,
+    )
+    quats_cpu = torch.tensor([0.7, -0.3, 0.4, 0.2], dtype=dtype).repeat(
+        len(scales_cpu), 1
+    )
+    quats_cpu.requires_grad_()
+    expected = _shortest_axis_reference(quats_cpu, scales_cpu)
+    expected_grad = torch.autograd.grad(expected.sum(), quats_cpu)[0]
+    quats = quats_cpu.detach().to(device).requires_grad_()
+    actual = shortest_axis_normals(quats, scales_cpu.to(device))
+    # sum supplies an expanded, zero-stride upstream gradient.
+    grad = torch.autograd.grad(actual.sum(), quats)[0]
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-6, rtol=2e-5)
+    torch.testing.assert_close(grad.cpu(), expected_grad, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("magnitude", [0.0, 1e-14, 5e-13, 1e-12, 2e-12, 1.0])
+def test_shortest_axis_normalization_clamp(device, dtype, magnitude):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    quats_cpu = (
+        torch.tensor([[0.5, -0.5, 0.5, 0.5], [0, 1, 0, 0], [0, 0, 1, 0]], dtype=dtype)
+        * magnitude
+    )
+    scales_cpu = torch.tensor([[1, 2, 3], [3, 1, 2], [2, 3, 1]], dtype=dtype)
+    weights = torch.tensor([[1, 2, 3], [-1, 0.5, 2], [2, -3, 1]], dtype=dtype)
+    quats_cpu.requires_grad_()
+    expected = _shortest_axis_reference(quats_cpu, scales_cpu)
+    expected_grad = torch.autograd.grad(expected, quats_cpu, weights)[0]
+    quats = quats_cpu.detach().to(device).requires_grad_()
+    actual = shortest_axis_normals(quats, scales_cpu.to(device))
+    grad = torch.autograd.grad(actual, quats, weights.to(device))[0]
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-6, rtol=2e-5)
+    # Below epsilon, gradients scale as 1/epsilon. Compare after removing
+    # that factor so harmless roundoff near a zero derivative stays small.
+    scale = max(magnitude, 1e-12)
+    torch.testing.assert_close(
+        grad.cpu() * scale, expected_grad * scale, atol=2e-5, rtol=2e-5
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_shortest_axis_scale_only_has_no_autograd_edge(device):
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device)
+    scales = torch.ones(1, 3, device=device, requires_grad=True)
+    assert not shortest_axis_normals(quats, scales).requires_grad
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_shortest_axis_zero_column_normalization(device, dtype):
+    # Clamping quaternion normalization can produce a zero rotation column.
+    # Exercise the final normal's epsilon clamp separately from the q clamp.
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("No CUDA device")
+    quats_cpu = torch.tensor([[0, 0.5e-12, 0.5e-12, 0]], dtype=dtype)
+    scales_cpu = torch.tensor([[2, 3, 1]], dtype=dtype)
+    weights = torch.tensor([[1, 2, 3]], dtype=dtype)
+    quats_cpu.requires_grad_()
+    expected = _shortest_axis_reference(quats_cpu, scales_cpu)
+    expected_grad = torch.autograd.grad(expected, quats_cpu, weights)[0]
+    quats = quats_cpu.detach().to(device).requires_grad_()
+    actual = shortest_axis_normals(quats, scales_cpu.to(device))
+    grad = torch.autograd.grad(actual, quats, weights.to(device))[0]
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-6, rtol=2e-5)
+    torch.testing.assert_close(
+        grad.cpu() * 1e-24, expected_grad * 1e-24, atol=2e-5, rtol=2e-5
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_shortest_axis_quaternion_gradcheck():
+    gpu_device = torch.device("cuda:0")
+    quats = torch.tensor(
+        [[0.7, -0.3, 0.4, 0.2], [-0.2, 0.5, 0.6, -0.4], [0.8, 0.1, -0.5, 0.3]],
+        dtype=torch.float64,
+        device=gpu_device,
+        requires_grad=True,
+    )
+    scales = torch.tensor(
+        [[1, 2, 3], [3, 1, 2], [2, 3, 1]], dtype=torch.float64, device=gpu_device
+    )
+    assert torch.autograd.gradcheck(
+        lambda q: shortest_axis_normals(q, scales), (quats,), fast_mode=True
     )

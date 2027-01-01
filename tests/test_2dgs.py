@@ -367,7 +367,7 @@ def test_rasterize_to_pixels_2dgs(
     tile_size = 16
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
-    _, isect_ids, flatten_ids = isect_tiles(
+    isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
@@ -382,7 +382,13 @@ def test_rasterize_to_pixels_2dgs(
     normals.requires_grad = True
     densify.requires_grad = True
 
-    (render_colors, render_alphas, render_normals, _, _,) = rasterize_to_pixels_2dgs(
+    (
+        render_colors,
+        render_alphas,
+        render_normals,
+        _,
+        _,
+    ) = rasterize_to_pixels_2dgs(
         means2d,
         ray_transforms,
         colors,
@@ -685,7 +691,7 @@ def test_rasterize_to_pixels_2dgs_densify_gradient():
     tile_size = 16
     tile_width = math.ceil(W / float(tile_size))
     tile_height = math.ceil(H / float(tile_size))
-    _, isect_ids, flatten_ids = isect_tiles(
+    isect_ids, flatten_ids = isect_tiles(
         means2d, radii, depths, tile_size, tile_width, tile_height
     )
     isect_offsets = isect_offset_encode(isect_ids, C, tile_width, tile_height)

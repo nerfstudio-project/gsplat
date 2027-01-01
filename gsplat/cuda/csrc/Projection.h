@@ -242,6 +242,74 @@ ProjectionUT3DGSFusedResult projection_ut_3dgs_fused(
     const at::optional<c10::intrusive_ptr<extdist::BivariateWindshieldModelParameters>> &external_distortion_params
 );
 
+void launch_rpc_projection_fwd_kernel(
+    // inputs
+    const at::Tensor means,  // [N, 3]
+    const at::Tensor covars, // [N, 3, 3]
+    const at::Tensor camera, // [90]
+    const at::Tensor origin, // [3]
+    double blur,
+    // outputs
+    at::Tensor means2d,  // [N, 2]
+    at::Tensor covars2d, // [N, 2, 2]
+    at::Tensor geodetic, // [N, 3]
+    at::Tensor status    // [N]
+);
+
+void launch_rpc_projection_fwd_kernels(
+    // inputs
+    const at::Tensor means,  // [N, 3]
+    const at::Tensor covars, // [N, 3, 3]
+    const at::Tensor camera, // [90]
+    const at::Tensor origin, // [3]
+    double blur,
+    // outputs
+    at::Tensor means2d,  // [N, 2]
+    at::Tensor covars2d, // [N, 2, 2]
+    at::Tensor geodetic, // [N, 3]
+    at::Tensor status    // [N]
+);
+
+void launch_rpc_projection_bwd_kernel(
+    // fwd inputs
+    const at::Tensor means,  // [N, 3]
+    const at::Tensor covars, // [N, 3, 3]
+    const at::Tensor camera, // [90]
+    const at::Tensor origin, // [3]
+    // fwd outputs
+    const at::Tensor geodetic, // [N, 3]
+    // grad outputs
+    const at::optional<at::Tensor> v_means2d,  // [N, 2]
+    const at::optional<at::Tensor> v_covars2d, // [N, 2, 2]
+    const at::optional<at::Tensor> v_geodetic, // [N, 3]
+    bool camera_requires_grad,
+    bool origin_requires_grad,
+    // grad inputs
+    at::Tensor v_means,  // [N, 3]
+    at::Tensor v_covars, // [N, 3, 3]
+    at::Tensor shared    // [93]: packed camera and origin gradients
+);
+
+void launch_rpc_projection_bwd_kernels(
+    // fwd inputs
+    const at::Tensor means,  // [N, 3]
+    const at::Tensor covars, // [N, 3, 3]
+    const at::Tensor camera, // [90]
+    const at::Tensor origin, // [3]
+    // fwd outputs
+    const at::Tensor geodetic, // [N, 3]
+    // grad outputs
+    const at::optional<at::Tensor> v_means2d,  // [N, 2]
+    const at::optional<at::Tensor> v_covars2d, // [N, 2, 2]
+    const at::optional<at::Tensor> v_geodetic, // [N, 3]
+    bool camera_requires_grad,
+    bool origin_requires_grad,
+    // grad inputs
+    at::Tensor v_means,  // [N, 3]
+    at::Tensor v_covars, // [N, 3, 3]
+    at::Tensor shared    // [93]: packed camera and origin gradients
+);
+
 void launch_projection_ewa_simple_fwd_kernel(
     // inputs
     const at::Tensor means,  // [..., C, N, 3]

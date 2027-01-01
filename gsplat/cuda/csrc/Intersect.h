@@ -37,9 +37,10 @@ class Tensor;
 
 namespace gsplat
 {
+inline constexpr uint32_t INTERSECT_TILE_BLOCK_SIZE = 256;
+
 struct TileIntersectResult
 {
-    at::Tensor tiles_per_gauss;
     at::Tensor isect_ids;
     at::Tensor flatten_ids;
 };
@@ -49,16 +50,15 @@ struct TorchArgDef<TileIntersectResult>
 {
     static auto to(const TileIntersectResult &r)
     {
-        return to_torch_args(r.tiles_per_gauss, r.isect_ids, r.flatten_ids);
+        return to_torch_args(r.isect_ids, r.flatten_ids);
     }
 
     template<class TT>
     static TileIntersectResult from(TT &&t)
     {
         return {
-            .tiles_per_gauss = std::get<0>(std::forward<TT>(t)),
-            .isect_ids       = std::get<1>(std::forward<TT>(t)),
-            .flatten_ids     = std::get<2>(std::forward<TT>(t)),
+            .isect_ids   = std::get<0>(std::forward<TT>(t)),
+            .flatten_ids = std::get<1>(std::forward<TT>(t)),
         };
     }
 };
@@ -138,14 +138,15 @@ void launch_intersect_tile_kernel(
     const uint32_t tile_size,
     const uint32_t tile_width,
     const uint32_t tile_height,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
+    at::optional<at::Tensor> tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     at::optional<at::Tensor> isect_ids,       // [n_isects]
     at::optional<at::Tensor> flatten_ids,     // [n_isects]
     // sparse-only: restrict enumeration to active tiles ([I, tile_height,
     // tile_width] bool). nullopt keeps the original dense behavior.
-    const at::optional<at::Tensor> tile_mask = c10::nullopt
+    const at::optional<at::Tensor> tile_mask = c10::nullopt,
+    at::optional<at::Tensor> image_offsets   = c10::nullopt // [I + 1], segmented-sort boundaries written during emit
 );
 
 void launch_intersect_tile_kernels(
@@ -161,14 +162,15 @@ void launch_intersect_tile_kernels(
     const uint32_t tile_size,
     const uint32_t tile_width,
     const uint32_t tile_height,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
-    at::optional<at::Tensor> isect_ids,       // [n_isects]
-    at::optional<at::Tensor> flatten_ids      // [n_isects]
+    at::optional<at::Tensor> tiles_per_block,             // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
+    at::optional<at::Tensor> isect_ids,                   // [n_isects]
+    at::optional<at::Tensor> flatten_ids,                 // [n_isects]
+    at::optional<at::Tensor> image_offsets = c10::nullopt // [I + 1], segmented-sort boundaries written during emit
 );
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
+std::tuple<at::Tensor, at::Tensor> intersect_tile_kernels_privateuseone(
     // inputs
     const at::Tensor means2d,                    // [..., N, 2] or [nnz, 2]
     const at::Tensor radii,                      // [..., N, 2] or [nnz, 2]
@@ -193,11 +195,12 @@ void launch_intersect_tile_lidar_kernel(
     const at::optional<at::Tensor> image_ids,    // [nnz]
     const at::optional<at::Tensor> gaussian_ids, // [nnz]
     const uint32_t I,
-    const at::optional<at::Tensor> cum_tiles_per_gauss, // [..., N] or [nnz]
+    const at::optional<at::Tensor> cum_tiles_per_block, // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
     // outputs
-    at::optional<at::Tensor> tiles_per_gauss, // [..., N] or [nnz]
-    at::optional<at::Tensor> isect_ids,       // [n_isects]
-    at::optional<at::Tensor> flatten_ids      // [n_isects]
+    at::optional<at::Tensor> tiles_per_block,             // [ceil(n_elements / INTERSECT_TILE_BLOCK_SIZE)]
+    at::optional<at::Tensor> isect_ids,                   // [n_isects]
+    at::optional<at::Tensor> flatten_ids,                 // [n_isects]
+    at::optional<at::Tensor> image_offsets = c10::nullopt // [I + 1], segmented-sort boundaries written during emit
 );
 
 void launch_intersect_offset_kernel(

@@ -33,6 +33,8 @@
 
 namespace gsplat
 {
+void register_accumulate_pixel_error_to_gaussians_cuda_impl(torch::Library &m);
+void register_accumulate_pixel_error_to_gaussians_privateuseone_impl(torch::Library &m);
 void register_adam_cuda_impl(torch::Library &m);
 void register_external_distortion_wrappers_cuda_impl(torch::Library &m);
 void register_gaussian_losses_cuda_impl(torch::Library &m);
@@ -1022,7 +1024,7 @@ TORCH_LIBRARY(gsplat, m)
     m.def(
         "intersect_tile(Tensor means2d, Tensor radii, Tensor depths, Tensor? conics, Tensor? opacities, Tensor? "
         "image_ids, Tensor? gaussian_ids, int? n_images, int tile_size, int tile_width, int tile_height, bool sort, "
-        "bool segmented) -> (Tensor, Tensor, Tensor)"
+        "bool segmented) -> (Tensor, Tensor)"
     );
     m.def("intersect_offset(Tensor isect_ids, int I, int tile_width, int tile_height) -> Tensor");
     m.def(
@@ -1036,8 +1038,20 @@ TORCH_LIBRARY(gsplat, m)
     m.def(
         "intersect_tile_lidar(__torch__.torch.classes.gsplat.RowOffsetStructuredSpinningLidarModelParametersExt lidar, "
         "Tensor means2d, Tensor radii, Tensor depths, Tensor? image_ids, Tensor? gaussian_ids, int? n_images, bool "
-        "sort, bool segmented) -> (Tensor, Tensor, Tensor)"
+        "sort, bool segmented) -> (Tensor, Tensor)"
     );
+
+#if GSPLAT_BUILD_3DGS || GSPLAT_BUILD_3DGUT
+    m.def(
+        "rpc_projection(Tensor means, Tensor covariance, Tensor camera, Tensor origin, float blur) -> (Tensor, Tensor, "
+        "Tensor, Tensor)"
+    );
+    m.def(
+        "rpc_projection_bwd(Tensor means, Tensor covariance, Tensor camera, Tensor origin, Tensor coordinates, Tensor? "
+        "grad_pixels, Tensor? grad_projected, Tensor? grad_coordinates, bool camera_gradient, bool origin_gradient) -> "
+        "(Tensor, Tensor, Tensor, Tensor)"
+    );
+#endif
 
 #if GSPLAT_BUILD_3DGS
     m.def(
@@ -1086,6 +1100,19 @@ TORCH_LIBRARY(gsplat, m)
         "backgrounds, Tensor? masks, Tensor tile_offsets, Tensor flatten_ids, Tensor render_alphas, Tensor last_ids, "
         "int image_width, int image_height, int tile_size, bool absgrad, Tensor v_render_colors, Tensor "
         "v_render_alphas, bool compute_v_backgrounds) -> (Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor?)"
+    );
+    m.def(
+        "rasterize_to_pixels_3dgs_median_depth(Tensor means, Tensor conic, Tensor features, Tensor opacity, "
+        "Tensor ids, Tensor offsets, int width, int height) -> "
+        "(Tensor rgb, Tensor alpha, Tensor depth, Tensor mean_depth, Tensor variance, Tensor normal, "
+        "Tensor axis_normal, Tensor out, Tensor remaining, Tensor last, Tensor median_id, Tensor contributors)"
+    );
+    m.def(
+        "rasterize_to_pixels_3dgs_median_depth_bwd(Tensor means, Tensor conic, Tensor features, Tensor opacity, "
+        "Tensor ids, Tensor offsets, Tensor remaining, Tensor last, Tensor median_id, Tensor out, "
+        "int width, int height, Tensor? grad_rgb, Tensor? grad_alpha, Tensor? grad_median_depth, "
+        "Tensor? grad_mean_depth, Tensor? grad_variance, Tensor? grad_normal, Tensor? grad_axis_normal) "
+        "-> (Tensor, Tensor, Tensor, Tensor)"
     );
     m.def(
         "rasterize_to_pixels_sparse(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "
@@ -1154,7 +1181,7 @@ TORCH_LIBRARY(gsplat, m)
         "__torch__.torch.classes.gsplat.RowOffsetStructuredSpinningLidarModelParametersExt? lidar_coeffs, "
         "__torch__.torch.classes.gsplat.BivariateWindshieldModelParameters? external_distortion_params, bool "
         "global_z_order, bool use_hit_distance, bool return_normals, int renderer_config, str? process_group_name, int "
-        "world_size) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
+        "world_size) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
         "Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, int)"
     );
 #endif
@@ -1208,7 +1235,7 @@ TORCH_LIBRARY(gsplat, m)
         "far_plane, float radius_clip, Tensor? backgrounds, bool packed, bool sparse_grad, bool absgrad, bool "
         "distloss, int? sh_degree, str render_mode, str depth_mode) -> (Tensor, Tensor, Tensor, Tensor?, Tensor, "
         "Tensor, Tensor, Tensor?, Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
-        "Tensor, Tensor, int, int, int)"
+        "Tensor, int, int, int)"
     );
 #endif
 
@@ -1252,6 +1279,10 @@ TORCH_LIBRARY(gsplat, m)
     );
 
 #if GSPLAT_BUILD_3DGS
+    m.def(
+        "accumulate_pixel_error_to_gaussians(Tensor means, Tensor conic, Tensor opacity, Tensor ids, "
+        "Tensor offsets, Tensor pixel_error, int width, int height) -> (Tensor, Tensor)"
+    );
     m.def(
         "mcmc_perturb_positions(Tensor(a!) positions, Tensor quats, Tensor scales, Tensor opacities, Tensor noise, "
         "float noise_scale, float t=0.005, float k=100.0) -> ()"
@@ -1302,6 +1333,7 @@ TORCH_LIBRARY_IMPL(gsplat, CUDA, m)
 #endif
 
 #if GSPLAT_BUILD_3DGS
+    gsplat::register_accumulate_pixel_error_to_gaussians_cuda_impl(m);
     gsplat::register_mcmc_perturb_cuda_impl(m);
 #endif
 
@@ -1317,14 +1349,15 @@ TORCH_LIBRARY_IMPL(gsplat, CUDA, m)
 TORCH_LIBRARY_IMPL(gsplat, PrivateUse1, m)
 {
 #if GSPLAT_BUILD_3DGS
+    gsplat::register_accumulate_pixel_error_to_gaussians_privateuseone_impl(m);
     gsplat::register_quat_scale_to_covar_privateuseone_impl(m);
 #endif
 
     gsplat::register_intersect_privateuseone_impl(m);
     gsplat::register_spherical_harmonics_privateuseone_impl(m);
 
-#if GSPLAT_BUILD_3DGS
     gsplat::register_projection_privateuseone_impl(m);
+#if GSPLAT_BUILD_3DGS
     gsplat::register_rasterization_privateuseone_impl(m);
 #endif
 
