@@ -28,6 +28,12 @@ constexpr int64_t rasterize_contributing_common_shmem_size()
     return CTA_SIZE * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
 }
 
+template<uint32_t CTA_SIZE>
+constexpr int64_t rasterize_contributing_dense_shmem_size()
+{
+    return rasterize_contributing_common_shmem_size<CTA_SIZE>() + CTA_SIZE * sizeof(uint32_t);
+}
+
 template<uint32_t TILE_SIZE, uint32_t CTA_SIZE, typename Accumulator>
 __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel(
     const int64_t n_isects,
@@ -64,9 +70,25 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel
     const uint32_t tile_y = blockIdx.y;
     const int32_t tile_id = blockIdx.y * grid_width + blockIdx.z;
 
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t thread_x = tid & TILE_MASK;
-    const uint32_t thread_y = tid >> TILE_SHIFT;
+    const uint32_t tid = threadIdx.x;
+    uint32_t thread_x, thread_y;
+    uint32_t pixel_row_stride;
+    if constexpr(CTA_SIZE == 64u && TILE_SIZE == 16u)
+    {
+        // Two warps, each owning an 8x16 pixel band (warp 0: rows 0..7,
+        // warp 1: rows 8..15); 4 pixels per thread at row stride 2.
+        const uint32_t warp = tid >> 5;
+        thread_x            = tid & 15u;
+        thread_y            = warp * 8u + ((tid >> 4u) & 1u);
+        pixel_row_stride    = 2u;
+    }
+    else
+    {
+        thread_x         = tid & TILE_MASK;
+        thread_y         = tid >> TILE_SHIFT;
+        pixel_row_stride = ROW_STRIDE;
+    }
+    const uint32_t warp_id = tid >> 5;
 
     tile_offsets += image_id * grid_height * grid_width;
     accum.init_image(image_id, image_width, image_height);
@@ -80,7 +102,7 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel
 #pragma unroll
     for(uint32_t p = 0; p < PIXELS_PER_THREAD; ++p)
     {
-        out_y[p]  = tile_y * TILE_SIZE + thread_y + p * ROW_STRIDE;
+        out_y[p]  = tile_y * TILE_SIZE + thread_y + p * pixel_row_stride;
         py[p]     = static_cast<float>(out_y[p]) + 0.5f;
         pix_id[p] = static_cast<int32_t>(out_y[p] * image_width + out_x);
     }
@@ -105,10 +127,11 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel
     const int64_t num_batches = (range_end - range_start + BATCH_SIZE - 1) / BATCH_SIZE;
 
     extern __shared__ int s[];
-    int32_t *id_batch      = reinterpret_cast<int32_t *>(s);                          // [BATCH_SIZE]
-    vec3 *xy_opacity_batch = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
-    vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
-    accum.init_shared(&conic_batch[BATCH_SIZE]);
+    int32_t *id_batch         = reinterpret_cast<int32_t *>(s);                          // [BATCH_SIZE]
+    vec3 *xy_opacity_batch    = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
+    vec3 *conic_batch         = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    uint32_t *warp_mask_batch = reinterpret_cast<uint32_t *>(&conic_batch[BATCH_SIZE]);  // [BATCH_SIZE]
+    accum.init_shared(&warp_mask_batch[BATCH_SIZE]);
 
 #pragma unroll
     for(uint32_t p = 0; p < PIXELS_PER_THREAD; ++p)
@@ -126,8 +149,11 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel
             const int32_t g       = flatten_ids[idx]; // flatten index in [I * N] or [nnz]
             id_batch[tid]         = g;
             const vec2 xy         = means2d[g];
-            xy_opacity_batch[tid] = {xy.x, xy.y, opacities[g]};
-            conic_batch[tid]      = conics[g];
+            const float opac      = opacities[g];
+            xy_opacity_batch[tid] = {xy.x, xy.y, opac};
+            const vec3 conic      = conics[g];
+            conic_batch[tid]      = conic;
+            warp_mask_batch[tid]  = gaussian_tile_warp_mask<TILE_SIZE, CTA_SIZE>(conic, xy, opac, tile_x, tile_y);
         }
 
         if constexpr(CTA_SIZE <= 32)
@@ -143,6 +169,10 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_kernel
         const uint32_t batch_size = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
         for(uint32_t t = 0; (t < batch_size) && (done_mask != ALL_DONE); ++t)
         {
+            if((warp_mask_batch[t] & (1u << warp_id)) == 0u)
+            {
+                continue;
+            }
             const int32_t g        = id_batch[t];
             const int32_t local_id = accum.local_id(g);
             const vec3 conic       = conic_batch[t];

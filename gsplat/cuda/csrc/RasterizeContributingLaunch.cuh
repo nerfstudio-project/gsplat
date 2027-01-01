@@ -66,7 +66,7 @@ void launch_contributing_dense(
         constexpr uint32_t PIXELS_PER_THREAD = TILE_SIZE * TILE_SIZE / CTA_SIZE;
         auto accum                           = make_accum.template operator()<PIXELS_PER_THREAD>();
         using Accumulator                    = decltype(accum);
-        const int64_t shmem_size             = rasterize_contributing_common_shmem_size<CTA_SIZE>()
+        const int64_t shmem_size             = rasterize_contributing_dense_shmem_size<CTA_SIZE>()
                                              + accum.extra_shmem_bytes(CTA_SIZE * PIXELS_PER_THREAD);
 
         if(cudaFuncSetAttribute(
@@ -135,20 +135,22 @@ void launch_contributing_sparse(
     {
         return;
     }
-    const uint32_t words = tile_pixel_mask.size(1);
-    const dim3 grid      = {AT, 1, 1};
+    const uint32_t words        = tile_pixel_mask.size(1);
+    const int64_t active_pixels = pixel_map.size(0);
+    const bool use_warp_mask    = active_pixels >= 8 * static_cast<int64_t>(AT);
+    const dim3 grid             = {AT, 1, 1};
 
-    auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE>()
+    auto launch_variant = [&]<uint32_t TILE_SIZE, uint32_t CTA_SIZE, bool USE_WARP_MASK>()
     {
         const dim3 threads                   = dim3{CTA_SIZE, 1, 1};
         constexpr uint32_t PIXELS_PER_THREAD = TILE_SIZE * TILE_SIZE / CTA_SIZE;
         auto accum                           = make_accum.template operator()<PIXELS_PER_THREAD>();
         using Accumulator                    = decltype(accum);
-        const int64_t shmem_size             = rasterize_contributing_common_shmem_size<CTA_SIZE>()
+        const int64_t shmem_size             = rasterize_contributing_sparse_shmem_size<CTA_SIZE, USE_WARP_MASK>()
                                              + accum.extra_shmem_bytes(CTA_SIZE * PIXELS_PER_THREAD);
 
         if(cudaFuncSetAttribute(
-               rasterize_contributing_common_sparse_kernel<TILE_SIZE, CTA_SIZE, Accumulator>,
+               rasterize_contributing_common_sparse_kernel<TILE_SIZE, CTA_SIZE, USE_WARP_MASK, Accumulator>,
                cudaFuncAttributeMaxDynamicSharedMemorySize,
                shmem_size
            )
@@ -161,7 +163,7 @@ void launch_contributing_sparse(
             );
         }
 
-        rasterize_contributing_common_sparse_kernel<TILE_SIZE, CTA_SIZE, Accumulator>
+        rasterize_contributing_common_sparse_kernel<TILE_SIZE, CTA_SIZE, USE_WARP_MASK, Accumulator>
             <<<grid, threads, shmem_size, at::cuda::getCurrentCUDAStream()>>>(
                 reinterpret_cast<const vec2 *>(means2d.const_data_ptr<float>()),
                 reinterpret_cast<const vec3 *>(conics.const_data_ptr<float>()),
@@ -183,11 +185,25 @@ void launch_contributing_sparse(
 
     if(tile_size == 16)
     {
-        launch_variant.template operator()<16, 256>();
+        if(use_warp_mask)
+        {
+            launch_variant.template operator()<16, 256, true>();
+        }
+        else
+        {
+            launch_variant.template operator()<16, 256, false>();
+        }
     }
     else if(tile_size == 4)
     {
-        launch_variant.template operator()<4, 16>();
+        if(use_warp_mask)
+        {
+            launch_variant.template operator()<4, 16, true>();
+        }
+        else
+        {
+            launch_variant.template operator()<4, 16, false>();
+        }
     }
     else
     {

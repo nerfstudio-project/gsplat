@@ -23,6 +23,12 @@
 
 namespace gsplat
 {
+template<uint32_t CTA_SIZE, bool USE_WARP_MASK>
+constexpr int64_t rasterize_contributing_sparse_shmem_size()
+{
+    return rasterize_contributing_common_shmem_size<CTA_SIZE>() + (USE_WARP_MASK ? CTA_SIZE * sizeof(uint32_t) : 0);
+}
+
 // Sparse counterpart of rasterize_contributing_common_kernel
 // (RasterizeContributingCommon.cuh). It reuses the same per-op Accumulator
 // (init_image / init / transmittance / on_hit / finalize) and the same
@@ -36,7 +42,7 @@ namespace gsplat
 // the global packed [P] index, so init_image is called with image_id 0 (no
 // per-image offset). Inactive in-tile positions stay resident to cooperatively
 // load shared memory but never call finalize.
-template<uint32_t TILE_SIZE, uint32_t CTA_SIZE, typename Accumulator>
+template<uint32_t TILE_SIZE, uint32_t CTA_SIZE, bool USE_WARP_MASK, typename Accumulator>
 __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_sparse_kernel(
     const vec2 *__restrict__ means2d,    // [I, N, 2] or [nnz, 2]
     const vec3 *__restrict__ conics,     // [I, N, 3] or [nnz, 3]
@@ -75,9 +81,21 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_sparse
     sparse_decode_tile(global_tile, n_tiles, tile_width, image_id, tile_x, tile_y);
     (void)image_id; // outputs are global [P, ...]; no per-image offset needed
 
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t thread_x = tid & TILE_MASK;
-    const uint32_t thread_y = tid >> TILE_SHIFT;
+    const uint32_t tid = threadIdx.x;
+    uint32_t thread_x, thread_y;
+    if constexpr(USE_WARP_MASK && CTA_SIZE == 256u && TILE_SIZE == 16u)
+    {
+        const uint32_t warp = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        thread_x            = (warp & 1u) * 8u + (lane & 7u);
+        thread_y            = (warp >> 1u) * 4u + (lane >> 3u);
+    }
+    else
+    {
+        thread_x = tid & TILE_MASK;
+        thread_y = tid >> TILE_SHIFT;
+    }
+    const uint32_t warp_id = tid >> 5;
 
     // Outputs are global [P, ...] indexed by pixel_map slot, so no per-image
     // pointer offset.
@@ -116,10 +134,18 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_sparse
     const int64_t num_batches = (range_end - range_start + BATCH_SIZE - 1) / BATCH_SIZE;
 
     extern __shared__ int s[];
-    int32_t *id_batch      = reinterpret_cast<int32_t *>(s);                          // [BATCH_SIZE]
-    vec3 *xy_opacity_batch = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
-    vec3 *conic_batch      = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
-    accum.init_shared(&conic_batch[BATCH_SIZE]);
+    int32_t *id_batch         = reinterpret_cast<int32_t *>(s);                          // [BATCH_SIZE]
+    vec3 *xy_opacity_batch    = reinterpret_cast<vec3 *>(&id_batch[BATCH_SIZE]);         // [BATCH_SIZE]
+    vec3 *conic_batch         = reinterpret_cast<vec3 *>(&xy_opacity_batch[BATCH_SIZE]); // [BATCH_SIZE]
+    uint32_t *warp_mask_batch = reinterpret_cast<uint32_t *>(&conic_batch[BATCH_SIZE]);  // [BATCH_SIZE]
+    if constexpr(USE_WARP_MASK)
+    {
+        accum.init_shared(&warp_mask_batch[BATCH_SIZE]);
+    }
+    else
+    {
+        accum.init_shared(&conic_batch[BATCH_SIZE]);
+    }
 
 #pragma unroll
     for(uint32_t p = 0; p < PIXELS_PER_THREAD; ++p)
@@ -137,8 +163,14 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_sparse
             const int32_t g       = flatten_ids[idx];
             id_batch[tid]         = g;
             const vec2 xy         = means2d[g];
-            xy_opacity_batch[tid] = {xy.x, xy.y, opacities[g]};
-            conic_batch[tid]      = conics[g];
+            const float opac      = opacities[g];
+            xy_opacity_batch[tid] = {xy.x, xy.y, opac};
+            const vec3 conic      = conics[g];
+            conic_batch[tid]      = conic;
+            if constexpr(USE_WARP_MASK)
+            {
+                warp_mask_batch[tid] = gaussian_tile_warp_mask<TILE_SIZE, CTA_SIZE>(conic, xy, opac, tile_x, tile_y);
+            }
         }
 
         if constexpr(CTA_SIZE <= 32)
@@ -154,6 +186,13 @@ __global__ void __launch_bounds__(CTA_SIZE) rasterize_contributing_common_sparse
         const uint32_t batch_size = static_cast<uint32_t>(remaining < BATCH_SIZE ? remaining : BATCH_SIZE);
         for(uint32_t t = 0; (t < batch_size) && (done_mask != ALL_DONE); ++t)
         {
+            if constexpr(USE_WARP_MASK)
+            {
+                if((warp_mask_batch[t] & (1u << warp_id)) == 0u)
+                {
+                    continue;
+                }
+            }
             const int32_t g        = id_batch[t];
             const int32_t local_id = accum.local_id(g);
             const vec3 conic       = conic_batch[t];
