@@ -479,7 +479,8 @@ def load_ply_to_splats(path: str) -> dict:
         ],
         axis=1,
     )
-    opacities = np.asarray(vertex["opacity"])
+    # Unlike the stacked fields, the single opacity column retains the PLY byte order.
+    opacities = np.ascontiguousarray(vertex["opacity"], dtype=np.float32)
     sh0 = np.stack(
         [
             np.asarray(vertex["f_dc_0"]),
@@ -524,7 +525,7 @@ def load_ply_to_splats(path: str) -> dict:
         "means": torch.from_numpy(np.ascontiguousarray(means)).float(),
         "scales": torch.from_numpy(np.ascontiguousarray(scales)).float(),
         "quats": torch.from_numpy(np.ascontiguousarray(quats)).float(),
-        "opacities": torch.from_numpy(np.ascontiguousarray(opacities)).float(),
+        "opacities": torch.from_numpy(opacities),
         "sh0": torch.from_numpy(np.ascontiguousarray(sh0[:, None, :])).float(),
         "shN": torch.from_numpy(np.ascontiguousarray(f_rest)).float(),
     }
