@@ -1121,6 +1121,10 @@ __global__ void __launch_bounds__(256) assemble_proj_features_kernel(
     // color loops fully unroll; on the generic path they track the runtime K/Dc.
     const uint32_t dc            = K16FAST ? 3u : Dc;
     const uint32_t cstride       = K16FAST ? 48u : (K * Dc); // coeff elems per gaussian
+    // Pad per-Gaussian fp32 SMEM row stride from 48 -> 52 floats (+16B, preserving uint4
+    // alignment) so 8-lane uint4 loads in sh16_3channel_eval hit disjoint 4-bank quads (0-way).
+    constexpr bool PAD_K16_FP32  = K16FAST && std::is_same_v<scalar_t, float>;
+    const uint32_t smem_cstride  = PAD_K16_FP32 ? 52u : cstride;
     const uint32_t tid           = threadIdx.x;
 
     // blockIdx.x -> n-tile within a (b,c); blockIdx.y -> flattened (b*C + c).
@@ -1137,14 +1141,36 @@ __global__ void __launch_bounds__(256) assemble_proj_features_kernel(
     //   [coeffs: TILE_ROWS*cstride scalar_t][means: TILE_ROWS*3 float][out: TILE_ROWS*width float]
     extern __shared__ __align__(16) char smem_raw[];
     scalar_t *smem_coeffs = reinterpret_cast<scalar_t *>(smem_raw);
-    float *smem_means     = reinterpret_cast<float *>(smem_coeffs + TILE_ROWS * cstride);
+    float *smem_means     = reinterpret_cast<float *>(smem_coeffs + TILE_ROWS * smem_cstride);
     float *smem_out       = smem_means + TILE_ROWS * 3;
 
     // --- coalesced loads into shared ---
     // coeffs are indexed by gaussian n only (shared across cameras).
-    for(uint32_t i = tid; i < rows * cstride; i += THREADS)
+    if constexpr(PAD_K16_FP32)
     {
-        smem_coeffs[i] = coeffs[static_cast<size_t>(rowBase) * cstride + i];
+        // 16 threads/row x 16 rows/step x 4 steps = 64 rows, 3 loads/thread, zero divmod.
+        const uint32_t r0 = tid >> 4;
+        const uint32_t c0 = tid & 15u;
+#pragma unroll
+        for(uint32_t step = 0; step < 4; ++step)
+        {
+            const uint32_t lr = step * 16u + r0;
+            if(lr < rows)
+            {
+                const scalar_t *g_row = coeffs + static_cast<size_t>(rowBase + lr) * 48u;
+                scalar_t *s_row       = smem_coeffs + lr * 52u;
+                s_row[c0 + 0u]        = g_row[c0 + 0u];
+                s_row[c0 + 16u]       = g_row[c0 + 16u];
+                s_row[c0 + 32u]       = g_row[c0 + 32u];
+            }
+        }
+    }
+    else
+    {
+        for(uint32_t i = tid; i < rows * cstride; i += THREADS)
+        {
+            smem_coeffs[i] = coeffs[static_cast<size_t>(rowBase) * cstride + i];
+        }
     }
     for(uint32_t i = tid; i < rows * 3u; i += THREADS)
     {
@@ -1200,7 +1226,7 @@ __global__ void __launch_bounds__(256) assemble_proj_features_kernel(
             if constexpr(K16FAST)
             {
                 opmath_t col[3];
-                sh16_3channel_eval<scalar_t, opmath_t, DEGREE>(smem_coeffs + lr * 48, dir, col);
+                sh16_3channel_eval<scalar_t, opmath_t, DEGREE>(smem_coeffs + lr * smem_cstride, dir, col);
                 dst[0] = apply_sh_post<opmath_t>(col[0], color_post);
                 dst[1] = apply_sh_post<opmath_t>(col[1], color_post);
                 dst[2] = apply_sh_post<opmath_t>(col[2], color_post);
@@ -1337,9 +1363,10 @@ void launch_assemble_proj_features_unpacked_fwd_kernel(
                 constexpr bool DEPTH_ZERO  = Dm::value == 2;
                 constexpr bool HAS_MASK    = Mk::value != 0;
                 constexpr bool EMIT_RELU   = Rl::value != 0;
-                const size_t smem          = static_cast<size_t>(TILE_ROWS) * 48 * sizeof(CoeffT)
-                                           + static_cast<size_t>(TILE_ROWS) * 3 * sizeof(float)
-                                           + static_cast<size_t>(TILE_ROWS) * width * sizeof(float);
+                constexpr size_t smem_cstride = std::is_same_v<CoeffT, float> ? 52u : 48u;
+                const size_t smem             = static_cast<size_t>(TILE_ROWS) * smem_cstride * sizeof(CoeffT)
+                                              + static_cast<size_t>(TILE_ROWS) * 3 * sizeof(float)
+                                              + static_cast<size_t>(TILE_ROWS) * width * sizeof(float);
                 // Opt in to >48KB dynamic shared memory (and surface an actionable
                 // error if the shape exceeds the device budget). The attribute is
                 // set once per kernel specialization: the request only grows with
