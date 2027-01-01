@@ -67,6 +67,12 @@ def get_build_parameters() -> SimpleNamespace:
         extra_ldflags += [
             os.path.join(jit.TORCH_LIB_PATH, f"{lib}.lib") for lib in torch_cuda_libs
         ]
+        # .cpp-only extension: MSVC needs cudart.lib explicitly
+        # (Linux resolves it through libtorch_cuda.so).
+        if jit.CUDA_HOME and not torch.version.hip:
+            extra_ldflags.append(
+                os.path.join(jit.CUDA_HOME, "lib", "x64", "cudart.lib")
+            )
     else:
         extra_ldflags += [
             os.path.join(jit.TORCH_LIB_PATH, f"lib{lib}.so") for lib in torch_cuda_libs
