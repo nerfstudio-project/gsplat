@@ -288,7 +288,8 @@ RasterizeToPixels3DGSFwdResult rasterize_to_pixels_3dgs_fwd(
     const at::Tensor &isect_offsets, // [..., tile_height, tile_width]
     const at::Tensor &flatten_ids,   // [n_isects]
     bool packed,
-    bool absgrad
+    bool absgrad,
+    [[maybe_unused]] bool deterministic
 )
 {
     check_rasterize_to_pixels_3dgs_inputs(
@@ -380,9 +381,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3
     const at::Tensor &isect_offsets, // [..., tile_height, tile_width]
     const at::Tensor &flatten_ids,   // [n_isects]
     bool packed,
-    bool absgrad
+    bool absgrad,
+    bool deterministic
 )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     check_rasterize_to_pixels_3dgs_inputs(
         means2d,
         conics,
@@ -501,7 +504,8 @@ RasterizeToPixels3DGSBwdResult rasterize_to_pixels_3dgs_bwd(
     int64_t tile_size,
     bool absgrad,
     const RasterizeToPixels3DGSGrad &grad,
-    bool compute_v_backgrounds
+    bool compute_v_backgrounds,
+    bool deterministic
 )
 {
     DEVICE_GUARD(means2d);
@@ -528,38 +532,74 @@ RasterizeToPixels3DGSBwdResult rasterize_to_pixels_3dgs_bwd(
         CHECK_INPUT(masks.value());
     }
 
-    at::Tensor v_means2d   = at::zeros_like(means2d);
-    at::Tensor v_conics    = at::zeros_like(conics);
-    at::Tensor v_colors    = at::zeros_like(colors);
-    at::Tensor v_opacities = at::zeros_like(opacities);
+    // The deterministic dequantize pass writes every output element when work is non-empty, avoiding zero-init.
+    const bool det_nonempty = deterministic
+                           && flatten_ids.size(0) > 0
+                           && means2d.numel() >= 2
+                           && image_width > 0
+                           && image_height > 0
+                           && render_alphas.numel() >= image_width * image_height
+                           && tile_offsets.numel() > 0;
+    at::Tensor v_means2d    = det_nonempty ? at::empty_like(means2d) : at::zeros_like(means2d);
+    at::Tensor v_conics     = det_nonempty ? at::empty_like(conics) : at::zeros_like(conics);
+    at::Tensor v_colors     = det_nonempty ? at::empty_like(colors) : at::zeros_like(colors);
+    at::Tensor v_opacities  = det_nonempty ? at::empty_like(opacities) : at::zeros_like(opacities);
     at::Tensor v_means2d_abs;
     if(absgrad)
     {
-        v_means2d_abs = at::zeros_like(means2d);
+        v_means2d_abs = det_nonempty ? at::empty_like(means2d) : at::zeros_like(means2d);
     }
 
-    launch_rasterize_to_pixels_3dgs_bwd_kernel(
-        means2d,
-        conics,
-        colors,
-        opacities,
-        backgrounds,
-        masks,
-        image_width,
-        image_height,
-        tile_size,
-        tile_offsets,
-        flatten_ids,
-        render_alphas,
-        last_ids,
-        v_render_colors,
-        v_render_alphas,
-        as_optional_tensor(v_means2d_abs),
-        v_means2d,
-        v_conics,
-        v_colors,
-        v_opacities
-    );
+    if(deterministic)
+    {
+        launch_rasterize_to_pixels_3dgs_bwd_det_kernel(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            backgrounds,
+            masks,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            render_alphas,
+            last_ids,
+            v_render_colors,
+            v_render_alphas,
+            as_optional_tensor(v_means2d_abs),
+            v_means2d,
+            v_conics,
+            v_colors,
+            v_opacities
+        );
+    }
+    else
+    {
+        launch_rasterize_to_pixels_3dgs_bwd_kernel(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            backgrounds,
+            masks,
+            image_width,
+            image_height,
+            tile_size,
+            tile_offsets,
+            flatten_ids,
+            render_alphas,
+            last_ids,
+            v_render_colors,
+            v_render_alphas,
+            as_optional_tensor(v_means2d_abs),
+            v_means2d,
+            v_conics,
+            v_colors,
+            v_opacities
+        );
+    }
 
     // --- Compute background gradient ----------------------------------
     // Background contribution is not produced by the CUDA backward kernel.
@@ -599,7 +639,8 @@ RasterizeToPixels3DGSResult rasterize_to_pixels_3dgs(
     const at::Tensor &isect_offsets,
     const at::Tensor &flatten_ids,
     bool packed,
-    bool absgrad
+    bool absgrad,
+    bool deterministic
 )
 {
     // Invoke the op through the dispatcher so its registered autograd is
@@ -620,7 +661,8 @@ RasterizeToPixels3DGSResult rasterize_to_pixels_3dgs(
         isect_offsets,
         flatten_ids,
         packed,
-        absgrad
+        absgrad,
+        deterministic
     );
     return {
         .renders         = fwd.renders,
@@ -878,9 +920,11 @@ std::tuple<at::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Ten
         // gradients of outputs
         const at::Tensor &v_render_colors, // [..., image_height, image_width, channels]
         const at::Tensor &v_render_alphas, // [..., image_height, image_width, 1]
-        bool compute_v_backgrounds
+        bool compute_v_backgrounds,
+        bool deterministic
     )
 {
+    TORCH_CHECK(!deterministic, "deterministic=True is not supported on PrivateUse1");
     DEVICE_GUARD(means2d);
     CHECK_INPUT(means2d);
     CHECK_INPUT(conics);

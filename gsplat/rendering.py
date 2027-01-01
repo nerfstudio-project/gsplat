@@ -17,6 +17,7 @@
 from dataclasses import dataclass
 import math
 from typing import Any, Dict, Optional, Tuple, cast
+import warnings
 
 import torch
 import torch.distributed
@@ -287,6 +288,7 @@ def rasterization(
         int
     ] = None,  # Currently only None or 3 is accepted.
     renderer_config: Optional[RendererConfig] = None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -483,6 +485,30 @@ def rasterization(
             :class:`RendererConfig_MixedBatch`, which uses the existing mixed-batch
             rasterizer implementation. Non-default configs require
             ``with_eval3d=True``.
+        deterministic: If True, uses a fixed-point ``int64`` atomic accumulation
+            backward kernel for classic and antialiased 3DGS pixel rasterization
+            (``with_eval3d=False`` on CUDA only; ``tile_size`` must be ``4`` or
+            ``16``) and the per-Gaussian deterministic spherical harmonics
+            backward path (for all channel counts ``D``). End-to-end backward is
+            bit-deterministic if and only if each ``(batch, Gaussian)`` receives
+            at most 2 camera contributions (counting cameras after all-gather in
+            ``distributed=True``) and ``viewmats.requires_grad`` is False. Under
+            this rule, ``packed=True`` (e.g., ``C <= 2`` without pose gradients)
+            is bit-exact; backward is non-deterministic when a Gaussian receives
+            ``>= 3`` contributions or with ``viewmats.requires_grad=True`` (a
+            ``UserWarning`` is emitted when ``viewmats.requires_grad``,
+            ``distributed=True``, or ``C > 2``). Error model: ``v_alpha`` and
+            geometry bounds are per-tile (isolated from outliers in other tiles,
+            though Gaussians overlapping an outlier tile share that tile's
+            bound), while ``v_colors`` bounds are per-image (``packed=False``)
+            or global across the batch (``packed=True``). Transient accumulator
+            memory is ``84 B/row`` at 3 channels (``100 B/row`` with
+            ``absgrad``), roughly ``~2.3x`` output gradient size (``+40.5 B/row``
+            if fallback triggers). Uses a full-call 2-pass fallback on non-SPD
+            conics, non-finite values, or bound overflow, and performs one host
+            synchronization (``overflow_flag.item()``) per ``channel_chunk``
+            block, which is incompatible with CUDA Graph capture. Not supported
+            with ``with_eval3d=True`` or on ``PrivateUse1``. Default is False.
 
     Returns:
         A tuple:
@@ -568,6 +594,27 @@ def rasterization(
         process_group_name = None
         world_size = 1
 
+    if deterministic and not with_eval3d:
+        reasons = []
+        if viewmats.requires_grad:
+            reasons.append("viewmats.requires_grad=True")
+        if distributed:
+            reasons.append("distributed=True")
+        if viewmats.dim() >= 3 and viewmats.shape[-3] > 2:
+            reasons.append(f"C={viewmats.shape[-3]} > 2")
+        if reasons:
+            warnings.warn(
+                "rasterization(..., deterministic=True) is only guaranteed "
+                "bit-deterministic end-to-end when each (batch, Gaussian) "
+                "receives at most 2 camera contributions and "
+                "viewmats.requires_grad is False; got "
+                + ", ".join(reasons)
+                + ". Floating-point atomics may be used in projection/SH "
+                "backward.",
+                UserWarning,
+                stacklevel=2,
+            )
+
     camera_model_type = _make_lazy_cuda_obj(f"CameraModelType.{camera_model.upper()}")
     sh_degree_value = sh_degree if sh_degree is not None else -1
     extra_signals_sh_degree_value = (
@@ -647,6 +694,7 @@ def rasterization(
         renderer_config_impl,
         process_group_name,
         world_size,
+        deterministic,
     )
 
     if absgrad and not with_eval3d:
@@ -691,7 +739,16 @@ def rasterization(
 
 
 def _maybe_evaluate_sh(
-    sh_degree, features, means, radii, viewmats, batch_dims, C, N, clamp
+    sh_degree,
+    features,
+    means,
+    radii,
+    viewmats,
+    batch_dims,
+    C,
+    N,
+    clamp,
+    deterministic: bool = False,
 ):
     num_batch_dims = len(batch_dims)
 
@@ -709,7 +766,12 @@ def _maybe_evaluate_sh(
     else:
         masks = (radii > 0).all(dim=-1)  # [..., C, N]
         features = spherical_harmonics(
-            sh_degree, means, viewmats, features, masks=masks
+            sh_degree,
+            means,
+            viewmats,
+            features,
+            masks=masks,
+            deterministic=deterministic,
         )  # [..., C, N, D]
         if clamp:
             # make it apple-to-apple with Inria's CUDA Backend.
@@ -750,6 +812,7 @@ def _rasterization(
         Tensor
     ] = None,  # [..., (C,) N, E], or [N, K, E] when extra_signals_sh_degree set
     extra_signals_sh_degree: Optional[int] = None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """A version of rasterization() that utilies on PyTorch's autograd.
 
@@ -765,6 +828,19 @@ def _rasterization(
     .. note::
         Compared to rasterization(), this function does not support some arguments such as
         `packed`, `sparse_grad` and `absgrad`.
+
+    Args:
+        deterministic: Forwarded to :func:`spherical_harmonics` when
+            ``sh_degree`` or ``extra_signals_sh_degree`` is set (enabling the
+            per-Gaussian deterministic SH backward path for all channel counts
+            ``D`` on CUDA). Note that ``_rasterization()`` runs the PyTorch
+            reference projection and rasterizer rather than the CUDA
+            ``rasterize_to_pixels`` backward kernel; see :func:`rasterization`
+            for the full CUDA determinism contract (bit-deterministic end-to-end
+            if and only if each ``(batch, Gaussian)`` receives at most 2 camera
+            contributions, counting cameras after all-gather in
+            ``distributed=True``, and ``viewmats.requires_grad`` is False).
+            Default is False.
     """
     from gsplat.cuda._torch_impl import (
         _fully_fused_projection,
@@ -906,7 +982,16 @@ def _rasterization(
     # Make sure they're clamped if evaluating SH.
     if has_color:
         colors = _maybe_evaluate_sh(
-            sh_degree, colors, means, radii, viewmats, batch_dims, C, N, True
+            sh_degree,
+            colors,
+            means,
+            radii,
+            viewmats,
+            batch_dims,
+            C,
+            N,
+            True,
+            deterministic=deterministic,
         )
 
     # Now do the same to the extra signals.
@@ -922,6 +1007,7 @@ def _rasterization(
             C,
             N,
             False,
+            deterministic=deterministic,
         )
         if has_color:
             # Concatenate colors and extra_signals for joint rasterization.

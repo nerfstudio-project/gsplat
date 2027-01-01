@@ -993,24 +993,27 @@ TORCH_LIBRARY(gsplat, m)
 
     m.def(
         "spherical_harmonics(int degrees_to_use, Tensor means, Tensor viewmats, Tensor coeffs, Tensor? masks, Tensor? "
-        "batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs=None) -> Tensor"
+        "batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs=None, bool deterministic=False) -> "
+        "Tensor"
     );
     m.def(
         "spherical_harmonics_bwd(int degrees_to_use, Tensor means, Tensor viewmats, Tensor coeffs, Tensor? masks, "
         "Tensor? batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs, Tensor v_colors, bool "
-        "compute_v_means, bool compute_v_viewmats, bool compute_v_viewmats_rs) -> (Tensor, Tensor?, Tensor?, Tensor?)"
+        "compute_v_means, bool compute_v_viewmats, bool compute_v_viewmats_rs, bool deterministic=False) -> (Tensor, "
+        "Tensor?, Tensor?, Tensor?)"
     );
     m.def("spherical_harmonics_l0(Tensor sh0) -> Tensor");
     m.def("spherical_harmonics_l0_bwd(Tensor sh0, Tensor v_colors) -> Tensor");
     m.def(
         "spherical_harmonics_l1_plus(int degrees_to_use, Tensor means, Tensor viewmats, Tensor shN, Tensor? masks, "
-        "Tensor? batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs=None) -> Tensor"
+        "Tensor? batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs=None, bool "
+        "deterministic=False) -> Tensor"
     );
     m.def(
         "spherical_harmonics_l1_plus_bwd(int degrees_to_use, Tensor means, Tensor viewmats, Tensor shN, Tensor? "
         "masks, Tensor? batch_ids, Tensor? camera_ids, Tensor? gaussian_ids, Tensor? viewmats_rs, Tensor v_colors, "
-        "bool compute_v_means, bool compute_v_viewmats, bool compute_v_viewmats_rs) -> (Tensor, Tensor?, Tensor?, "
-        "Tensor?)"
+        "bool compute_v_means, bool compute_v_viewmats, bool compute_v_viewmats_rs, bool deterministic=False) -> "
+        "(Tensor, Tensor?, Tensor?, Tensor?)"
     );
     m.def(
         "assemble_proj_features_unpacked_fwd(int degrees_to_use, int B, int C, int N, int Dc, int E, int color_post, "
@@ -1079,13 +1082,14 @@ TORCH_LIBRARY(gsplat, m)
     m.def(
         "rasterize_to_pixels_3dgs(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? backgrounds, "
         "Tensor? masks, int image_width, int image_height, int tile_size, Tensor isect_offsets, Tensor flatten_ids, "
-        "bool packed, bool absgrad) -> (Tensor, Tensor, Tensor, Tensor)"
+        "bool packed, bool absgrad, bool deterministic=False) -> (Tensor, Tensor, Tensor, Tensor)"
     );
     m.def(
         "rasterize_to_pixels_3dgs_bwd(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "
         "backgrounds, Tensor? masks, Tensor tile_offsets, Tensor flatten_ids, Tensor render_alphas, Tensor last_ids, "
         "int image_width, int image_height, int tile_size, bool absgrad, Tensor v_render_colors, Tensor "
-        "v_render_alphas, bool compute_v_backgrounds) -> (Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor?)"
+        "v_render_alphas, bool compute_v_backgrounds, bool deterministic=False) -> (Tensor?, Tensor, Tensor, Tensor, "
+        "Tensor, Tensor?)"
     );
     m.def(
         "rasterize_to_pixels_sparse(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "
@@ -1154,8 +1158,8 @@ TORCH_LIBRARY(gsplat, m)
         "__torch__.torch.classes.gsplat.RowOffsetStructuredSpinningLidarModelParametersExt? lidar_coeffs, "
         "__torch__.torch.classes.gsplat.BivariateWindshieldModelParameters? external_distortion_params, bool "
         "global_z_order, bool use_hit_distance, bool return_normals, int renderer_config, str? process_group_name, int "
-        "world_size) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
-        "Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, int)"
+        "world_size, bool deterministic=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
+        "Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, int)"
     );
 #endif
 

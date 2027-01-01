@@ -132,7 +132,8 @@ namespace
         bool global_z_order,
         bool use_hit_distance,
         bool return_normals,
-        bool distributed
+        bool distributed,
+        bool deterministic
     )
     {
         CHECK_INPUT(means);
@@ -274,6 +275,7 @@ namespace
         }
         TORCH_CHECK(!use_hit_distance || with_eval3d, "hit-distance render modes require with_eval3d=True");
         TORCH_CHECK(!return_normals || with_eval3d, "return_normals=True requires with_eval3d=True");
+        TORCH_CHECK(!deterministic || !with_eval3d, "deterministic=True is not supported with with_eval3d=True");
         TORCH_CHECK(!sparse_grad || packed, "sparse_grad is only supported when packed is True");
         TORCH_CHECK(!sparse_grad || means.dim() == 2, "sparse_grad does not support batch dimensions");
         TORCH_CHECK(
@@ -624,11 +626,38 @@ namespace
         const at::optional<at::Tensor> &batch_ids,
         const at::optional<at::Tensor> &camera_ids,
         const at::optional<at::Tensor> &gaussian_ids,
-        bool clamp_after_bias
+        bool clamp_after_bias,
+        bool deterministic = false
     )
     {
-        at::Tensor coeffs_for_visible = gaussian_ids.has_value() ? coeffs.index({gaussian_ids.value()}) : coeffs;
-        at::Tensor values             = spherical_harmonics(
+        at::Tensor coeffs_for_visible;
+        if(gaussian_ids.has_value())
+        {
+            int64_t B = 1;
+            for(int64_t dim = 0; dim < means.dim() - 2; ++dim)
+            {
+                B *= means.size(dim);
+            }
+            if(deterministic && B > 1 && batch_ids.has_value())
+            {
+                // Broadcast [N, K, D] to [B, N, K, D] (zero-copy view) before
+                // indexing by (batch_ids, gaussian_ids) so IndexBackward0
+                // accumulates at most C contributions per (batch, Gaussian),
+                // then reduces across B deterministically.
+                coeffs_for_visible = coeffs.unsqueeze(0)
+                                         .expand({B, coeffs.size(0), coeffs.size(1), coeffs.size(2)})
+                                         .index({batch_ids.value(), gaussian_ids.value()});
+            }
+            else
+            {
+                coeffs_for_visible = coeffs.index({gaussian_ids.value()});
+            }
+        }
+        else
+        {
+            coeffs_for_visible = coeffs;
+        }
+        at::Tensor values = spherical_harmonics(
             degree,
             means,
             viewmats,
@@ -637,7 +666,8 @@ namespace
             batch_ids,
             camera_ids,
             gaussian_ids,
-            viewmats_rs
+            viewmats_rs,
+            deterministic
         );
         values = values + 0.5;
         return clamp_after_bias ? at::clamp_min(values, 0.0) : values;
@@ -790,7 +820,8 @@ Rasterization3DGSResult rasterization_3dgs(
     bool return_normals,
     int64_t renderer_config,
     const at::optional<std::string> &process_group_name,
-    int64_t world_size
+    int64_t world_size,
+    bool deterministic
 )
 {
     DEVICE_GUARD(means);
@@ -838,7 +869,8 @@ Rasterization3DGSResult rasterization_3dgs(
         global_z_order,
         use_hit_distance,
         return_normals,
-        distributed
+        distributed,
+        deterministic
     );
 
     const int64_t batch_ndim                   = means.dim() - 2;
@@ -1132,7 +1164,8 @@ Rasterization3DGSResult rasterization_3dgs(
                 colors.value(),
                 extra_in,
                 depths_in,
-                valid_gaussians
+                valid_gaussians,
+                deterministic
             );
             fused_assembled = true;
         }
@@ -1157,7 +1190,8 @@ Rasterization3DGSResult rasterization_3dgs(
                                        batch_ids_opt,
                                        camera_ids_opt,
                                        gaussian_ids_opt,
-                                       true // clamp_after_bias
+                                       true, // clamp_after_bias
+                                       deterministic
                                    )
                                  : normalize_features_layout_3dgs(
                                        colors.value(), means, B, C, N, batch_ids_opt, camera_ids_opt, gaussian_ids_opt
@@ -1181,7 +1215,8 @@ Rasterization3DGSResult rasterization_3dgs(
                           batch_ids_opt,
                           camera_ids_opt,
                           gaussian_ids_opt,
-                          false // clamp_after_bias
+                          false, // clamp_after_bias
+                          deterministic
                       )
                     : normalize_features_layout_3dgs(
                           extra_signals.value(), means, B, C, N, batch_ids_opt, camera_ids_opt, gaussian_ids_opt
@@ -1422,7 +1457,8 @@ Rasterization3DGSResult rasterization_3dgs(
                 raster_isect_offsets,
                 raster_flatten_ids,
                 packed,
-                absgrad
+                absgrad,
+                deterministic
             );
             render_color_chunks.push_back(raster.renders);
             if(!render_alphas.defined())

@@ -448,6 +448,7 @@ def spherical_harmonics(
     camera_ids: Optional[Tensor] = None,  # [nnz]
     gaussian_ids: Optional[Tensor] = None,  # [nnz]
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+    deterministic: bool = False,
 ) -> Tensor:
     """Computes spherical harmonics.
 
@@ -475,6 +476,18 @@ def spherical_harmonics(
         gaussian_ids: Gaussian indices in packed mode.
         viewmats_rs: Optional rolling-shutter endpoint matrices. When provided,
             SH uses the camera position averaged across both endpoints.
+        deterministic: If True, uses a deterministic per-Gaussian backward path
+            whenever direction gradients are requested (for all channel counts
+            ``D``), making unpacked SH backward bit-for-bit deterministic on
+            CUDA. Raises on PrivateUse1; packed SH backward uses float atomics
+            when a Gaussian receives 3+ contributions or when
+            viewmats.requires_grad is True. (End-to-end ``rasterization()``
+            backward is bit-deterministic if and only if each
+            ``(batch, Gaussian)`` receives at most 2 camera contributions,
+            counting cameras after all-gather in ``distributed=True``, and
+            ``viewmats.requires_grad`` is False, including ``packed=True``
+            under this rule.)
+            Default: False.
 
     Returns:
         Spherical harmonics. ``[..., C, N, D]`` or ``[nnz, D]``.
@@ -491,6 +504,7 @@ def spherical_harmonics(
         None if camera_ids is None else camera_ids.contiguous(),
         None if gaussian_ids is None else gaussian_ids.contiguous(),
         None if viewmats_rs is None else viewmats_rs.contiguous(),
+        deterministic,
     )
 
 
@@ -520,6 +534,7 @@ def spherical_harmonics_l1_plus(
     camera_ids: Optional[Tensor] = None,  # [nnz]
     gaussian_ids: Optional[Tensor] = None,  # [nnz]
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+    deterministic: bool = False,
 ) -> Tensor:
     """Computes the l>=1 components of spherical harmonics.
 
@@ -542,6 +557,18 @@ def spherical_harmonics_l1_plus(
         gaussian_ids: Gaussian indices in packed mode.
         viewmats_rs: Optional rolling-shutter endpoint matrices. When provided,
             SH uses the camera position averaged across both endpoints.
+        deterministic: If True, uses a deterministic per-Gaussian backward path
+            whenever direction gradients are requested (for all channel counts
+            ``D``), making unpacked SH backward bit-for-bit deterministic on
+            CUDA. Raises on PrivateUse1; packed SH backward uses float atomics
+            when a Gaussian receives 3+ contributions or when
+            viewmats.requires_grad is True. (End-to-end ``rasterization()``
+            backward is bit-deterministic if and only if each
+            ``(batch, Gaussian)`` receives at most 2 camera contributions,
+            counting cameras after all-gather in ``distributed=True``, and
+            ``viewmats.requires_grad`` is False, including ``packed=True``
+            under this rule.)
+            Default: False.
 
     Returns:
         l>=1 features. ``[..., C, N, D]`` or ``[nnz, D]``.
@@ -558,6 +585,7 @@ def spherical_harmonics_l1_plus(
         None if camera_ids is None else camera_ids.contiguous(),
         None if gaussian_ids is None else gaussian_ids.contiguous(),
         None if viewmats_rs is None else viewmats_rs.contiguous(),
+        deterministic,
     )
 
 
@@ -578,8 +606,10 @@ class RegisterSphericalHarmonics:
             camera_ids,
             gaussian_ids,
             viewmats_rs,
+            deterministic,
         ) = inputs
         ctx.degrees_to_use = degrees_to_use
+        ctx.deterministic = deterministic
         # save_for_backward round-trips None as None, so the optional masks save directly.
         ctx.save_for_backward(
             means,
@@ -623,6 +653,7 @@ class RegisterSphericalHarmonics:
             # needs_input_grad, even though setup_context receives them after
             # fill_defaults(). viewmats_rs is therefore absent when it is None.
             len(ctx.needs_input_grad) > 8 and ctx.needs_input_grad[8],
+            ctx.deterministic,
         )
         return (
             None,  # degrees_to_use
@@ -634,6 +665,7 @@ class RegisterSphericalHarmonics:
             None,  # camera_ids
             None,  # gaussian_ids
             v_viewmats_rs,
+            None,  # deterministic
         )
 
 
@@ -1513,6 +1545,7 @@ def rasterize_to_pixels(
     masks: Optional[Tensor] = None,  # [..., tile_height, tile_width]
     packed: bool = False,
     absgrad: bool = False,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Rasterizes Gaussians to pixels.
 
@@ -1532,6 +1565,29 @@ def rasterize_to_pixels(
         masks: Optional tile mask to skip rendering GS to masked tiles. [..., tile_height, tile_width]. Default: None.
         packed: If True, the input tensors are expected to be packed with shape [nnz, ...]. Default: False.
         absgrad: If True, the backward pass will compute a `.absgrad` attribute for `means2d`. Default: False.
+        deterministic: If True, uses a fixed-point ``int64`` atomic accumulation
+            backward kernel for classic and antialiased 3DGS on CUDA only
+            (``tile_size`` must be ``4`` or ``16``; raises on ``PrivateUse1``),
+            giving bit-exact deterministic rasterizer backward gradients across
+            runs for both ``packed=False`` and ``packed=True``. (In end-to-end
+            :func:`~gsplat.rendering.rasterization`, backward is
+            bit-deterministic if and only if each ``(batch, Gaussian)`` receives
+            at most 2 camera contributions, counting cameras after all-gather in
+            ``distributed=True``, and ``viewmats.requires_grad`` is False,
+            including ``packed=True`` under this rule; backward is
+            non-deterministic when a Gaussian receives ``>= 3`` contributions or
+            with ``viewmats.requires_grad=True``.) Error model: ``v_alpha`` and
+            geometry bounds are per-tile (isolated from outliers in other tiles,
+            though Gaussians overlapping an outlier tile share that tile's
+            bound), while ``v_colors`` bounds are per-image (``packed=False``)
+            or global across the batch (``packed=True``). Transient accumulator
+            memory is ``84 B/row`` at 3 channels (``100 B/row`` with
+            ``absgrad``), roughly ``~2.3x`` output gradient size (``+40.5 B/row``
+            if fallback triggers). Uses a full-call 2-pass fallback on non-SPD
+            conics, non-finite values, or bound overflow, and performs one host
+            synchronization (``overflow_flag.item()``) per call (one per
+            ``channel_chunk`` block in ``rasterization()``), which is
+            incompatible with CUDA Graph capture. Default: False.
 
     Returns:
         A tuple:
@@ -1560,6 +1616,7 @@ def rasterize_to_pixels(
         flatten_ids.contiguous(),
         packed,
         absgrad,
+        deterministic,
     )
     if absgrad:
         means2d.absgrad = means2d_absgrad
@@ -2033,6 +2090,7 @@ class RegisterRasterizeToPixels3DGS:
             flatten_ids,
             _packed,
             absgrad,
+            deterministic,
         ) = inputs
         _render_colors, render_alphas, means2d_absgrad, last_ids = output
         # last_ids and the absgrad holder are forward-internal; the backward fills the
@@ -2042,6 +2100,7 @@ class RegisterRasterizeToPixels3DGS:
         ctx.height = image_height
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
+        ctx.deterministic = deterministic
         ctx.save_for_backward(
             means2d,
             conics,
@@ -2100,6 +2159,7 @@ class RegisterRasterizeToPixels3DGS:
             ctx.needs_input_grad[
                 4
             ],  # compute_v_backgrounds (backgrounds is input index 4)
+            ctx.deterministic,
         )
         # The abs gradient is not a returned input grad; surface it by filling the
         # saved means2d.absgrad holder in place.
@@ -2119,6 +2179,7 @@ class RegisterRasterizeToPixels3DGS:
             None,  # flatten_ids
             None,  # packed
             None,  # absgrad
+            None,  # deterministic
         )
 
 

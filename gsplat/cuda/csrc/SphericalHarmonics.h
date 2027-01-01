@@ -41,7 +41,8 @@ at::Tensor spherical_harmonics(
     const at::optional<at::Tensor> &batch_ids,
     const at::optional<at::Tensor> &camera_ids,
     const at::optional<at::Tensor> &gaussian_ids,
-    const at::optional<at::Tensor> &viewmats_rs = c10::nullopt
+    const at::optional<at::Tensor> &viewmats_rs = c10::nullopt,
+    bool deterministic                          = false
 );
 
 void launch_spherical_harmonics_fwd_kernel(
@@ -118,7 +119,8 @@ void launch_spherical_harmonics_bwd_kernel(
     at::Tensor v_coeffs,
     at::optional<at::Tensor> v_means,
     at::optional<at::Tensor> v_viewmats,
-    at::optional<at::Tensor> v_viewmats_rs
+    at::optional<at::Tensor> v_viewmats_rs,
+    const bool deterministic = false
 );
 
 void launch_spherical_harmonics_l1_plus_bwd_kernel(
@@ -137,7 +139,8 @@ void launch_spherical_harmonics_l1_plus_bwd_kernel(
     at::Tensor v_coeffs,
     at::optional<at::Tensor> v_means,
     at::optional<at::Tensor> v_viewmats,
-    at::optional<at::Tensor> v_viewmats_rs
+    at::optional<at::Tensor> v_viewmats_rs,
+    const bool deterministic = false
 );
 
 // Precompute R^T t, averaged across shutter endpoints when viewmats_rs is
@@ -220,7 +223,8 @@ at::Tensor assemble_proj_features(
     const at::Tensor &coeffs,
     const at::optional<at::Tensor> &extra,
     const at::optional<at::Tensor> &depths,
-    const at::optional<at::Tensor> &masks
+    const at::optional<at::Tensor> &masks,
+    bool deterministic = false
 );
 
 // Forward-only dispatcher op: assembles proj_features in place into `out`.
